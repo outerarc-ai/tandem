@@ -1,0 +1,18 @@
+{
+  "model_path": "config",
+  "component_weights_paths": {
+    "transformer": "/dev/shm/dit.safetensors",
+    "text_encoder": "weights/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+    "vae": "weights/vae/minimax_h3_image_vae_fp16.safetensors"
+  },
+  "prompt": "A futuristic tram gliding through a rainy neon city street at night, reflections on wet asphalt, cinematic lighting, wide angle",
+  "width": 1024,
+  "height": 1024,
+  "num_inference_steps": 6,
+  "seed": 42,
+  "component_residency": "all=resident",
+  "minimax_h3_adaln_online": false,
+  "warmup_mode": "off",
+  "output_path": "paper/sglang_runs_cold_1k/p03_s42_1024x1024",
+  "min_generation_area": 1048576
+}

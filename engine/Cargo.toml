@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tandem-core",
+    "crates/tandem-npu",
+    "crates/tandem-igpu",
+    "crates/tandem-model",
+    "crates/tandem-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "LicenseRef-MITNC-1.1"
+
+[profile.release]
+opt-level = 3
+debug = false
+lto = "thin"
+codegen-units = 1

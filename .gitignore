@@ -1,0 +1,20 @@
+/engine/target/
+/engine/native/
+/engine/native_variants/
+/engine/build/
+/build/
+/runs/
+*.safetensors
+*.xclbin
+*_M*_K*_N*.bin
+*.so
+# Keep the sanitized paper logs and per-run SGLang logs tracked.
+!paper/logs/*.log
+!paper/sglang_runs/*/sglang.log
+!paper/sglang_runs_cold_1k/*/sglang.log
+!paper/sglang_runs_default_2k_1024/*/sglang.log
+!paper/sglang_lh_2k_raw_*/*/*.log
+!paper/headline_raw/*.log
+__pycache__/
+*.pyc
+.DS_Store

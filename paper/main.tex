@@ -1,0 +1,783 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{caption}
+\usepackage{microtype}
+
+\hypersetup{colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,urlcolor=blue!55!black}
+\setlength{\parskip}{2pt}
+\setlength{\emergencystretch}{4em}
+\newcommand{\sys}{Tandem}
+\newcommand{\igpu}{iGPU}
+\newcommand{\npu}{NPU}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{\sys: A Unified-Memory Dual-Engine Inference System for MiniMax-H3-Image on AMD Ryzen AI MAX+ 395}
+\author{Di Hu\thanks{Corresponding author: \texttt{hudi@novocube.ai}. ORCID: 0009-0004-5233-3947.} \quad Yige Xue \quad Xinwei Zheng \quad Shan Yang}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We present \sys, a from-scratch inference system for the Comfy-Org W8A8 ConvRot quantized MiniMax-H3-Image diffusion transformer on the AMD Ryzen AI MAX+ 395 (40-CU RDNA 3.5 \igpu, 32-AIE XDNA~2 NPU, 128\,GB unified memory).
+The 50-block DiT's four linear projections and the 50-layer pruned Qwen3-VL text encoder use int8 weights and int8 activations with 256-way Hadamard rotation and per-channel scales; attention, elementwise operations, and the VAE stay bf16 (the VAE stores fp16 weights); DiT+TE occupy 48.1\,GB. We do not evaluate bf16, and quality is compared only against SGLang int8 on the same weights.
+\sys{} co-designs (i) a 256-byte-aligned safetensors pack mapped with \code{mmap} and \code{hipHostRegister}, (ii) int8 GEMM and raw-WMMA bf16 attention on the \igpu, (iii) a resident-B/streaming-B int8 GEMM on the NPU emitting raw int32 accumulators, and (iv) an N-split dual-engine scheduler with a shared XRT userptr output buffer and a single-rounding \igpu{} consumer that makes dual and \igpu-only outputs bit-identical for any activation scale.
+On 2048$^2$, 6-step generation over a 5-prompt subset (15 cold starts/engine), \sys{} reduces cold-start wall time from 135.53\,s (SGLang int8) to 30.28\,s (4.48$\times$), denoise from 35.83\,s to 26.76\,s (1.34$\times$), and VAE from 3.67\,s to 1.60\,s (2.29$\times$).
+At 1024$^2$, cold-start wall drops from 111.31\,s to 8.94\,s (12.46$\times$, load-dominated), denoise from 24.55\,s to 6.81\,s (3.60$\times$ cold-start; 8.33\,s steady-state in a reused-process diagnostic, 1.22$\times$), and VAE from 0.75\,s to 0.33\,s (2.26$\times$).
+Matched-latent comparisons against SGLang int8 give 29.42\,dB PSNR (SSIM 0.966, LPIPS 0.035) on the 2048$^2$ lighthouse prompt and 20.64/22.10\,dB mean over a 5-prompt subset at 1024$^2$/2048$^2$; Tandem is bit-reproducible and dual/\igpu-only parity is exact.
+We also report a 20-prompt matrix, cross-shape microbenchmarks, ablations, negative results, and a source-available artifact package.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Local inference of large image-generation models on a single consumer or workstation SoC is increasingly attractive, yet the hardware is markedly different from the data-center GPUs for which most inference systems are designed.
+The AMD Ryzen AI MAX+ 395 (Strix Halo) is a particularly interesting target: it provides a 40-CU RDNA 3.5 \igpu{}, a 32-AIE XDNA~2 NPU, and a 128\,GB unified LPDDR5X memory pool shared by CPU, \igpu{}, and \npu{}~\cite{amd395,rocm}.
+The unified memory eliminates host-to-device copies, but the memory bandwidth is modest compared with discrete GPUs, the \igpu{} lacks native FP8 matrix units, and the NPU is a spatial dataflow accelerator with a small on-chip scratchpad rather than a programmable GPU.
+At the same time, the NPU is idle while the \igpu{} runs attention and elementwise operations, and the \igpu{} is idle during parts of the NPU dataflow; using both engines effectively is an architectural scheduling problem rather than a single-kernel optimization.
+
+We study the Comfy-Org W8A8 ConvRot quantized MiniMax-H3-Image~\cite{minimaxh3,comfyh3} checkpoint, a representative modern image-generation workload: a 50-block diffusion transformer (DiT) with hidden size 5376 (and a 2688-dimensional time embedding), four projections per block (qkv, fc1, fc2, out), a 50-layer pruned Qwen3-VL text encoder (TE, 27.1\,GB int8), and a VAE.
+\textbf{Model scope.} Throughout this paper, ``H3-Image'' refers to the Comfy-Org W8A8 ConvRot quantized checkpoint~\cite{comfyh3}: the DiT's four linear projections and the TE store int8 weights and consume int8 activations after a 256-way Hadamard rotation~\cite{quarot,spinquant}, with per-channel float32 weight scales and per-row activation scales, while attention, elementwise operations, and the VAE remain bf16 (the VAE stores fp16 weights, 1.17\,GB). We do not evaluate the bf16 checkpoint. The DiT and TE mapped files total 48.1\,GB (DiT 21.0\,GB, TE 27.1\,GB; the raw int8 DiT payload is 19.27\,GB, with the remainder in scales, other bf16/fp16/fp32 tensors, and aligned-pack/metadata overhead); all quality comparisons are against SGLang int8 on the same quantized weights.
+On the 395, loading these weights through a Python/PyTorch stack (SGLang~\cite{sglang}) spends about 95\,s of non-generation time (median of per-run wall minus generated over 15 cold-start 2048$^2$ runs: 135.53\,s median wall and 41.40\,s median generation; about 20\,s Python startup/import, 64\,s pipeline setup and weight loading, 1\,s shutdown, plus per-run setup/save), and the denoising stage alone takes 35.8\,s for a 2048$^2$, 6-step image.
+Our goal is to answer a concrete systems question: \emph{how fast can this workload run on a 395 when both the \igpu{} and the NPU are treated as first-class engines and the unified memory is used directly?}
+
+We build \sys{}, a Rust-hosted engine with C++/HIP kernels and an IRON-based NPU path, and make the following contributions:
+\begin{enumerate}[leftmargin=1.4em,itemsep=2pt]
+  \item \textbf{Zero-copy weight residency.} A 256-byte-aligned safetensors repack of the DiT and TE weights, loaded with \code{mmap} and pinned with \code{hipHostRegister}, removes the load-time copy and gives the \igpu{} direct access to the 48.1\,GB of weights in unified memory. The overlapping TE/DiT load timers total 1.97\,s (1.08\,s TE encode incl.\ pinning + 0.89\,s DiT load; 2.03\,s median over the 15-run subset) versus $\sim$95\,s of non-generation time for SGLang; the aligned layout is non-standard and we provide a lossless \code{--restore} path.
+  \item \textbf{iGPU int8 GEMM and WMMA attention.} A 128$\times$256 int8 GEMM tile with single-buffered LDS, register staging, padding, and limited unrolling reaches 34.9--36.0\,TOPS on H3's 2K shapes in the cross-shape benchmark, with a 40.7\,TOPS peak on qkv. A raw-WMMA bf16 attention kernel with register-resident online softmax, transposed $S^\top$ reduction, KT=32 tiling, and 16 warps reaches 29.0\,TF, matching SGLang's 28.9\,TF on the same shape.
+  \item \textbf{NPU int8 GEMM.} We adapt IRON's GEMM design to int8 A/B with a raw int32 accumulator output; the \igpu{} consumer applies the per-channel scales, so the NPU does not carry a bf16 scale epilogue. B is resident in the memtile for qkv/fc1 (B\_MAX\_SLOTS=8; at kt=768 the pool holds 7 slots = 354{,}816\,B, exactly fitting their 7 k-tiles), reaching 25.8\,TOPS on the full qkv 2K shape with padded M=4352 (24.7\,TOPS useful; practical ceiling; the 33.3\,TOPS inner-loop ceiling is not reached by single-depth L1); out/fc2 (10/20 k-tiles after K padding to a 768 multiple) stream B per k-tile with \code{m\_chunk=1}. At 1024$^2$, seq\_len=1088 is padded to M=1280 (17.6\% padding). K padding and a single context avoid per-projection context switches.
+  \item \textbf{Dual-engine N-split scheduling.} The four projections are split along N between \igpu{} and NPU using measured retention factors on the qkv shape (95\% / 69\% under contention); shape-indexed NPU buckets (M=1280 and M=4352) carry calibrated splits and an explicit plan selector chooses dual or iGPU-only; the NPU emits raw int32 accumulators and the \igpu{} consumer applies \code{bf16(acc * xs * ws)} in a single fp32 multiply-round step, making the slice bit-exact with the \igpu{} path for arbitrary activation scales (verified by \code{dual-check} on all four M=512 projection slices, zero mismatches), and a shared XRT userptr buffer avoids copies. In-model linear layers sustain an effective 51.5\,TOPS; the raw-int32 epilogue is associated with +1.07\,s at 2048$^2$ and $-0.11$\,s at 1024$^2$ (within noise) in unpaired comparisons versus an earlier bf16-output NPU. The retention factors (95\%/69\%) come from an earlier qkv measurement with a different kernel/split and serve as design guidance, not a strict bound for the release binary.
+  \item \textbf{End-to-end and systematic evaluation.} Over the 5-prompt subset (15 cold-start runs per engine), \sys{} achieves 4.48$\times$ cold-start wall, 1.34$\times$ denoise, and 2.29$\times$ VAE speedups at 2048$^2$; at 1024$^2$, the 12.46$\times$ wall ratio is load-dominated, stage medians give 3.60$\times$ cold-start denoise and 2.26$\times$ VAE, and a reused-process diagnostic gives 1.22$\times$ steady-state denoise; the cold-start protocol includes SGLang's one-time attention import/JIT. We also report a 20-prompt $\times$ 3-seed $\times$ 2-resolution evaluation, cross-shape int8/bf16 microbenchmarks, matched-latent quality and determinism measurements (PSNR, SSIM, LPIPS), ablations, and negative results.
+\end{enumerate}
+
+\section{Related Work}
+\label{sec:related}
+\paragraph{Diffusion inference systems.}
+SGLang~\cite{sglang} provides the serving stack we use as the baseline, including a diffusion path that runs MiniMax-H3-Image through PyTorch and quantized kernels; Hugging Face Diffusers~\cite{diffusers} provides the reference pipeline.
+xDiT~\cite{xdit} and DistriFusion~\cite{distrifusion} parallelize diffusion transformers across multiple GPUs via sequence/patch parallelism, and DeepCache~\cite{deepcache} exploits temporal redundancy across denoising steps.
+These systems target discrete GPUs and multi-device scaling; our focus is complementary: a single unified-memory APU where an \igpu{} and an NPU share one physical memory pool, and where weight residency and heterogeneous co-execution, not multi-device parallelism, are the primary levers.
+\paragraph{Quantization and rotation.}
+Rotation-based quantization (QuaRot~\cite{quarot}, SpinQuant~\cite{spinquant}) makes int8 activations and weights practical by spreading outliers; weight-only and activation-aware LLM quantization (GPTQ~\cite{gptq}, AWQ~\cite{awq}, SmoothQuant~\cite{smoothquant}) established per-channel scaling and calibration practices.
+Diffusion-specific quantization (Q-Diffusion~\cite{qdiffusion}, PTQD~\cite{ptqd}, SVDQuant~\cite{svdquant}) addresses timestep-dependent activations and outlier channels.
+The Comfy-Org checkpoint we use applies a 256-way Hadamard rotation with per-channel scales~\cite{comfyh3}, and its comfy-kitchen kernels~\cite{comfy_kitchen} are the reference int8 implementation we compare against.
+Our contribution is not a new quantization scheme but an engine and memory layout that consume this W8A8 format efficiently on both engines, including a raw-int32 NPU drain with iGPU-side single-rounding scale application that makes N-split execution bit-identical to the iGPU-only path.
+\paragraph{Efficient attention and GEMM kernels.}
+FlashAttention~\cite{flashattn} and FlashAttention-2~\cite{flashattn2} established IO-aware online-softmax attention; SageAttention~\cite{sageattention} applies low-bit attention to diffusion models.
+On AMD GPUs, rocWMMA and rocBLAS~\cite{rocblas} expose matrix cores, Composable Kernel~\cite{ck} provides tile primitives, and AITer~\cite{aiter} supplies high-performance attention/GEMM kernels used by SGLang.
+Our \igpu{} kernels are written directly against HIP/rocWMMA and the RDNA 3.5 WMMA builtins, while the SGLang baseline uses AITer/comfy-kitchen kernels; we report both in-model rates and cross-shape microbenchmarks so the comparison is not tied to one shape.
+\paragraph{Heterogeneous APU and unified-memory execution.}
+ROCm/rocWMMA~\cite{rocm} exposes the \igpu's WMMA instructions, XRT~\cite{xrt} provides the userptr and buffer interfaces for the NPU, and IRON~\cite{iron} offers AI Engine operator templates.
+Prior heterogeneous work includes smartphone CPU/NPU co-execution (PowerInfer-2~\cite{powerinfer2}), NPU-offloading systems that partition and pipeline prefill subgraphs between CPU/GPU and NPU (llm.npu~\cite{llmnpu}), table-lookup low-bit edge inference on CPUs (T-MAC~\cite{tmac}), and unified-memory array frameworks (MLX~\cite{mlx}); roofline analysis~\cite{roofline} guides our bandwidth/compute bounds.
+Diffusion-specific caching methods such as TeaCache~\cite{teacache} and DuCa~\cite{duca} reduce the number of denoising steps or blocks and are orthogonal to our per-projection co-execution.
+Prior work typically treats the \igpu{} and NPU as alternatives or targets a different device class; we co-execute them on the same linear layers with contention-aware N splitting and a shared output buffer, and report where the approach does not pay off (Section~\ref{sec:negative}).
+
+\section{Hardware and Workload Characterization}
+\label{sec:background}
+
+\subsection{AMD Ryzen AI MAX+ 395}
+The SoC integrates 40 RDNA 3.5 compute units (\code{gfx1151}) and a 32-AIE XDNA~2 NPU (4$\times$8 array) with a 128\,GB unified LPDDR5X memory pool.
+Table~\ref{tab:hw} summarizes the relevant hardware limits measured or observed on our machine.
+The \igpu{} supports WMMA bf16 and int8 matrix instructions; it has 256 vector registers (VGPRs) per thread and 64\,KB of LDS per CU.
+The NPU exposes 64\,KB L1 per AIE, 512\,KB memtile per column, and int8 $8\times8\times8$ mmul instructions; an NPU dispatch costs roughly 160\,$\mu$s.
+The unified memory sustains 212--241\,GB/s in our measurements, far below discrete-GPU HBM, so both arithmetic efficiency and data movement matter.
+ROCm 7.2.4 and XRT 2.25.37 are used throughout (Appendix~\ref{app:repro}).
+We did not measure package power or clock frequencies; retention factors below are inferred from throughput under concurrency.
+
+\begin{table}[!t]
+\centering
+\small
+\caption{Hardware parameters and measured ceilings on the AMD Ryzen AI MAX+ 395. Values are specific to this machine, software stack, and measurement date.}
+\label{tab:hw}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Component & Parameter & Value / measured \\
+\midrule
+\igpu & Architecture & RDNA 3.5, \code{gfx1151}, 40 CU \\
+ & Register file & 256 VGPRs/thread \\
+ & LDS & 64\,KB/CU \\
+ & int8 GEMM (H3 2K shapes) & 34.9--36.0\,TOPS sweep; 40.7\,TOPS peak \\
+ & bf16 WMMA (register / LDS operands) & 53.9\,TF / 10.96\,TF \\
+\npu & Architecture & XDNA~2, 32 AIE (4$\times$8) \\
+ & L1 / memtile & 64\,KB/AIE / 512\,KB/column \\
+ & int8 GEMM (qkv full shape, padded M) & 25.8\,TOPS padded (24.7 useful; practical ceiling) \\
+ & dispatch overhead & $\sim$160\,$\mu$s/op \\
+Memory & Capacity & 128\,GB unified LPDDR5X \\
+ & Measured bandwidth & 212--241\,GB/s \\
+ & GTT-visible budget & $\sim$108\,GiB \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Quantized MiniMax-H3-Image checkpoint}
+\label{sec:model}
+All experiments in this paper use the Comfy-Org W8A8 ConvRot quantized MiniMax-H3-Image checkpoint~\cite{comfyh3}; we do not evaluate the bf16 model. The DiT's four linear projections (qkv, fc1, fc2, out) and the TE run int8 W8A8; attention, elementwise operations, and the VAE run bf16.
+Table~\ref{tab:model} summarizes the components. Both engines consume the same quantized weights and the same W8A8 activation format, and all quality comparisons are against SGLang int8 on this checkpoint.
+
+\begin{table}[!t]
+\centering
+\small
+\caption{Quantized H3-Image components used throughout the paper. The DiT's four linear projections and the TE use int8 weights and int8 activations (W8A8); attention/elementwise remain bf16, and the VAE uses fp16 weights with bf16 compute. No bf16 reference model is evaluated.}
+\label{tab:model}
+\begin{tabular}{@{}llrp{4.9cm}@{}}
+\toprule
+Component & Precision & Size & Notes \\
+\midrule
+DiT (50 blocks) & W8A8 linear; bf16 attn & 21.0\,GB & 256-way Hadamard; per-channel \code{ws}; per-row \code{xs} \\
+TE (50-layer Qwen3-VL) & int8 W8A8 & 27.1\,GB & pruned from a 32B-class model; config declares 64 layers \\
+VAE decoder & fp16 weights & 1.17\,GB & bf16 compute; WMMA attn+RoPE \\
+\midrule
+Total & & 48.1\,GB + 1.17\,GB & DiT + TE (W8A8) plus VAE (fp16) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The DiT is a 50-block transformer; each block contains a qkv projection ($21504\times5376$), an fc1 projection ($28672\times5376$), an fc2 projection ($5376\times14336$), and an out projection ($5376\times7168$).
+At 2048$^2$, the DiT operates on $M=4160$ rows (4096 image tokens plus 64 padded text tokens); six sampling steps yield $300$ block-instance executions.
+Attention operates over 4142 tokens per instance (4096 image tokens plus 46 text tokens; full attention in our configuration) with 56 heads $\times$ 128 inner dim = 7168; elementwise operations (modulation, rotation, SiLU) operate on hidden size 5376 and FFN size 14336.
+The text encoder is a 50-layer pruned Qwen3-VL-32B checkpoint (27.1\,GB int8, 1602 tensors; the config still declares 64 layers); the VAE decoder has 1.17\,GB of fp16 weights (converted to bf16 for compute).
+Concretely, the W8A8 ConvRot format stores each weight matrix as int8 \code{qW} after a 256-way regular Hadamard rotation, with a per-channel float32 scale \code{ws}; activations are quantized per row with a scale \code{xs}.
+All K dimensions are multiples of 256, which matches the 256-way rotation.
+This quantized scope matters for the comparison: both Tandem and SGLang execute the same int8 DiT/TE weights, so our quality numbers measure implementation agreement on a quantized model rather than quantization error against bf16.
+Table~\ref{tab:shapes} lists the DiT shapes and the NPU padding used for each.
+
+\begin{table}[!t]
+\centering
+\small
+\caption{DiT projection shapes at 2048$^2$ ($M=4160$) and the NPU slice configuration. The NPU pads M to a multiple supported by the compiled instruction stream and pads K to a multiple of the 768-element k-tile; A/B padding columns are zero. At 1024$^2$, $M=1088$ is padded to the M=1280 bucket (17.6\% padding).}
+\label{tab:shapes}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Projection & M & K & N & NPU M / K padding \\
+\midrule
+qkv & 4160 & 5376 & 21504 & 4352 / 5376 \\
+fc1 & 4160 & 5376 & 28672 & 4352 / 5376 \\
+fc2 & 4160 & 14336 & 5376 & 4352 / 15360 \\
+out & 4160 & 7168 & 5376 & 4352 / 7680 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{System Design}
+\label{sec:design}
+
+Figure~\ref{fig:arch} shows the overall architecture.
+A Rust host process orchestrates tokenization, the sampling loop, the dual-engine scheduler, and output writing; the \igpu{} executes int8 GEMMs, attention, elementwise kernels, TE layers, and VAE decoding; the NPU executes int8 GEMM slices for the four DiT projections.
+All large buffers live in unified memory.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig_arch.pdf}
+\caption{\sys{} architecture and request execution. (a) Weights are mapped zero-copy from a 256B-aligned safetensors pack into unified memory; the \igpu{} and NPU execute different N slices of each DiT projection concurrently and share output buffers through XRT userptr. (b) One request runs TE encode, 6$\times$50 DiT blocks, and VAE decode; linear layers use the dual-engine N split while attention, elementwise, TE, and VAE run on the \igpu. The NPU emits raw int32 accumulators and the \igpu{} consumer applies \code{bf16((float)acc * xs * ws)} in a single fp32 multiply-round step.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Zero-copy aligned weight pack}
+\label{sec:aligned}
+Loading 48.1\,GB of weights into a conventional PyTorch process requires reading the file, allocating device-visible memory, and copying or registering each tensor; in our measurements this dominates cold start (about 95\,s of non-generation time for SGLang; Section~\ref{sec:e2e} gives the breakdown).
+The 395's unified memory lets the \igpu{} read host memory directly, but only if the pages are pinned and the tensor addresses satisfy vector-load alignment.
+We repack the DiT and TE safetensors files with \code{pack\_aligned.py}: the JSON header and every tensor's \code{data\_offsets[0]} are padded so that the data section and each tensor start on a 256-byte boundary.
+Tensor names, dtypes, shapes, and payload bytes are unchanged; only gaps are inserted (48{,}270 bytes for DiT, 67{,}128 bytes for TE).
+The engine maps the file with \code{mmap} and registers the mapping with \code{hipHostRegister}, after which \igpu{} kernels read weights in place.
+The aligned layout is intentionally non-standard: because tensor offsets are no longer contiguous from zero, standard safetensors readers reject it.
+We document this prominently in the model package and provide \code{pack\_aligned.py --restore} to reconstruct a contiguous standard file without changing payload bytes.
+
+\subsection{iGPU int8 GEMM}
+\label{sec:igpu-gemm}
+The int8 GEMM is the dominant operation (70\% of denoising).
+Our kernel uses a 128$\times$256 output tile, a $K$ tile of 128, a single-buffered LDS tile of 52.2\,KB, register staging, and \code{\#pragma unroll 2}.
+The single-buffer choice fits one block per CU within the 64\,KB LDS limit while leaving room for the accumulator and staging; the limited unroll keeps the kernel at 173 VGPRs with zero spills (full unrolling spills 348 bytes and drops throughput to 16\,TOPS).
+Padding the shared-memory row stride by 8 elements removes lane 0/8 bank conflicts.
+In a dedicated kernel benchmark the peak reaches 40.7\,TOPS on qkv (37.5--39.1\,TOPS on fc1/fc2/out), versus 34.4--37.6\,TOPS for reference comfy\_kitchen kernels~\cite{comfy_kitchen}; a separate cross-shape sweep (Figure~\ref{fig:cross}) measures 34.9--36.0\,TOPS on H3 shapes. We use 40.7\,TOPS as the optimistic \igpu{} ceiling and 34.9--36.0\,TOPS as the conservative range.
+
+\subsection{Attention}
+\label{sec:attention}
+H3 attention is a full 4142-token self-attention with 56 heads $\times$ 128 inner dim = 7168, accounting for about 20\% of denoising time.
+We implement a raw \code{wmma\_*\_bf16} builtin kernel with \code{v16bf} fragments.
+Online softmax~\cite{flashattn} keeps the running maximum $m$ and denominator $l$ in registers, and the kernel computes $S^\top = K Q^\top$ so that row reductions become a single \code{xor 16} shuffle instead of a wider reduction.
+Keys and values are tiled with KT=32 and double-buffered; each warp has a private P buffer with stride 40, 16 warps cover 256 query rows per block, and split prefetch overlaps the next K/V tile with the current computation.
+Values are pre-transposed by the GEMM epilogue.
+The kernel sustains 29.0\,TF bf16 on the 2K attention microbenchmark (in-model attention is 27.3\,TF), close to SGLang's 28.9\,TF on the same shape. A microbenchmark shows 53.9\,TF with both WMMA operands in registers versus 10.96\,TF with both from LDS; the kernel sits at 51\% of the optimistic register-operand reference (27.3/53.9\,TF in-model). Barrier count (1--8 extra barriers change time by 3--11\%), LDS bandwidth, softmax, WMMA ILP, occupancy, and KT=48/64 tiling were ruled out (Section~\ref{sec:negative}), so this dataflow is the sustained rate.
+
+\subsection{VAE and text encoder}
+\label{sec:vae-te}
+The VAE decoder is memory-bound (arithmetic intensity about 64; at the ~25\,TF production bf16 GEMM rate---22.1\,TF on one 2088$\times$4096$\times$1024 shape---effective operand bandwidth is about 390\,GB/s), so layout and launch overhead dominate.
+We use a 256$\times$256 bf16 GEMM with tile-major weights, device buffers, a 512-row big kernel for $M\ge512$, batch 9, and WMMA attention with RoPE fused into qkv; VAE decoding takes 1.60\,s in the 2K matrix (1.66\,s in the lighthouse validation) versus 3.67\,s for SGLang (2.29$\times$), and is bit-identical across repeats.
+The TE runs a fused GPU pipeline (qk-norm + RoPE, causal GQA, SwiGLU) with persistent pinned buffers; TE encoding takes 1.08--1.09\,s in the 2K runs, dominated by pinning 27\,GB of TE weights (about 0.6\,s), with about 0.2\,s of compute.
+
+\subsection{NPU int8 GEMM}
+\label{sec:npu}
+The XDNA~2 NPU is a spatial array of 32 AIEs with 64\,KB L1 per AIE and 512\,KB memtile per column; Figure~\ref{fig:npu} summarizes the dataflow.
+We adapt IRON's GEMM design~\cite{iron} to int8 A/B and a raw int32 accumulator output; per-channel weight scales are applied on the \igpu{} consumer side, where the single-rounding epilogue \code{bf16((float)acc * xs * ws)} matches the \igpu{} GEMM path exactly.
+Weights are packed at runtime into the NPU's consumption order (8$\times$8$\times$8 microblocks) with scales embedded; packing runs on a background thread and overlaps with loading and early denoising.
+The design allows \code{B\_MAX\_SLOTS=8}; at \code{kt=768} the actual memtile pool holds 7 slots (354{,}816\,B), so B is resident when the number of k-tiles fits the pool and streams per k-tile otherwise; A and C are double-buffered with \code{C\_DEPTH=2}.
+Raw int32 doubles the C element width, so each row-block is drained as two half-M objects; this keeps the memtile C footprint and the B slot budget identical to a bf16-output design (7 resident B slots with \code{kt=768}).
+qkv/fc1 have K=5376 = 7$\times$768 (7 k-tiles), so B is full-K resident and reused across all M rows; out/fc2 have K zero-padded to 7680/15360 (10/20 k-tiles), exceeding the slot budget, so B streams per k-tile with \code{m\_chunk=1}. Isolated out/fc2 slices therefore deliver lower throughput than qkv/fc1 (Figure~\ref{fig:cross}).
+The design uses \code{CT\_K=128}; larger values exceed the hardware DMA descriptor limit, and \code{C\_DEPTH=4} fails compilation, while \code{C\_DEPTH=1} can hang with resident B.
+A single xclbin/instruction context with \code{kt=768} is shared by all four projections to avoid per-block context switches.
+In a full-qkv single-engine benchmark (N=21504, M padded to 4352) the NPU reaches 25.8\,TOPS in 38.98\,ms, which is 24.7\,TOPS on the unpadded M=4160 basis; in the dual path the NPU executes an N=7168 slice, whose isolated wall throughput is 23.0\,TOPS (Figure~\ref{fig:cross}). The inner-loop compute ceiling is 33.3\,TOPS, but it is not reached by the single-depth-L1 dataflow; 25.8\,TOPS is the practical ceiling for this design. Isolated N-slice shapes deliver 16.2--23.0\,TOPS wall (18.0--25.7\,TOPS kernel-only). All reported NPU numbers are for the NPU slice only (raw-int32 drain); the per-channel scale application runs on the \igpu{} consumer and is included in end-to-end timings, not in isolated NPU throughput. At 1024$^2$, the M=1280 bucket pads seq\_len=1088 by 17.6\%, so the 1K bucket's useful rate is lower than its padded rate (1088/1280 = 85\% useful).
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig_npu.pdf}
+\caption{NPU int8 dataflow. A (qX, int8) and packed B (int8 weights with per-channel scales) stream into the 32-AIE array; qkv/fc1 keep B resident in the 7-slot memtile pool (7 k-tiles at \code{kt=768}), while out/fc2 stream B per k-tile after K padding. The NPU drains raw int32 C (\code{C\_DEPTH=2}, two half-M drains) into a shared XRT userptr buffer; the \igpu{} consumer applies the scales in a single fp32 multiply-round step.}
+\label{fig:npu}
+\end{figure}
+
+\subsection{Dual-engine scheduling}
+\label{sec:dual}
+We split each projection along N between the \igpu{} and the NPU; Figure~\ref{fig:dual} shows the dataflow and rounding path.
+The two engines write into a shared output buffer: the NPU bridge allocates an XRT userptr buffer~\cite{xrt} backed by \code{hipHostMalloc} memory that the \igpu{} can also access, avoiding an explicit copy; the NPU slice outputs total about 102\,GB (int32) over six steps, which at the measured 13.5\,GB/s copy rate would cost about 7.6\,s.
+Because both engines share the unified memory fabric and the SoC power/thermal envelope, concurrent execution reduces each engine's throughput relative to solo operation through memory arbitration and frequency sharing rather than raw bandwidth saturation (the combined traffic is far below the 212\,GB/s DRAM limit; we did not measure power or clocks directly).
+Retention factors measured on the qkv shape under concurrency with an earlier kernel/split (about 95\% for the \igpu{} and 69\% for the NPU; fc2 and out are less affected) guide the N split so that both engines finish together; they are not a strict bound for the release binary.
+The engine keeps one calibrated record per padded-M bucket: the released build ships M=1280 (1024$^2$, seq\_len=1088 padded to 1280) and M=4352 (2048$^2$, seq\_len=4160 padded to 4352), both using qkv 7168, fc1 9472, fc2 1536, and out 1408 NPU columns; each bucket's splits are independently configurable.
+Strategy selection is explicit: \code{Dual} is chosen only on an exact bucket match with rows at least \code{H3\_DUAL\_MIN\_ROWS} (default 1024) and \code{H3\_BUILD} set; otherwise the engine selects \code{IgpuOnly}. Rows below the threshold or an unset build are silent iGPU-only; a missing bucket/stream or NPU init failure logs the reason.
+Exact matching is deliberate: using a larger bucket would spend more time on zero-padded rows than the \igpu{} slice it replaces, and runtime split auto-tuning would add timing jitter and break bit-reproducibility; per-bucket splits are calibrated offline and fixed (Section~\ref{sec:ablations} reports a 1K split sweep).
+The NPU writes raw int32 accumulators, and the \igpu{} consumer kernels apply \code{bf16((float)acc * xs * ws)} in fp32---the same operation and evaluation order as the \igpu{} GEMM epilogue.
+This single-rounding path is bit-exact with the \igpu{} computation for arbitrary per-row activation scales \code{xs} and per-channel weight scales \code{ws}, and removes the earlier power-of-two restriction on \code{xs}.
+\code{dual-check} reports zero mismatches on all four M=512 projection slices (qkv/out/fc1/fc2, including split consumers), and end-to-end dual and \igpu-only images have identical MD5 at both 1024$^2$ and 2048$^2$; repeated runs of either path are also bit-identical.
+In-model linear layers sustain an effective 51.5\,TOPS; the 95\%/69\% retention factors come from an earlier qkv measurement with a different kernel/split and are design guidance, not a strict bound for the release binary.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig_dual.pdf}
+\caption{Dual-engine N-split computation and rounding path. The same quantized activation \code{qX} and scales feed both engines: the \igpu{} computes its N slice and applies the epilogue directly, while the NPU computes its N slice as raw int32 accumulators into a shared XRT userptr buffer and the \igpu{} consumer applies the identical \code{bf16(acc * xs * ws)} fp32 multiply-round step. The two paths are bit-identical for arbitrary activation scales, so N splitting changes only scheduling, not numerics.}
+\label{fig:dual}
+\end{figure}
+
+\subsection{Elementwise fusions}
+We fuse modulation with 256-way rotation (\code{modulate\_rotq}, 727$\to$433\,ms) and SiLU with the subsequent rotation (\code{silu\_mul\_rotq}).
+A four-column vectorized layout for \code{silu\_mul\_rotq} (four concurrent 64-thread groups, int2 bf16 loads, 4-byte int8 stores) reduces barriers from 84 to 28 per row and improves the kernel from 866.7\,ms to 565.4\,ms (1.53$\times$) while remaining bit-identical.
+
+\subsection{Implementation notes}
+\label{sec:impl}
+The engine is about 6{,}811 lines (Rust 4{,}887, HIP 1{,}666, C++/headers 258), with diagnostic switches documented in the repository.
+The Rust host owns tokenization, scheduling, and sampling; C++ bridges expose HIP and XRT userptr; NPU kernels are generated from the Python \code{iron\_i8} design and loaded as xclbin/instruction streams.
+The harness records return code, size, and SHA-256 and decodes every PNG with Pillow; boundary checks (odd resolutions, empty prompt, unwritable output) return non-zero exit codes, as does \code{dual-check} on any mismatch; \code{gpu-selftest} returns non-zero when an exact/approximate kernel exceeds its tolerance gate (attention uses a looser relative-L2 gate) and prints diagnostic diffs for the remaining microbenchmarks.
+\code{H3\_PROFILE} is value-based: unset or \code{0} disables per-stage synchronization, and \code{1} enables it.
+
+\section{Evaluation}
+\label{sec:eval}
+
+\subsection{Experimental setup}
+All experiments run on the same AMD Ryzen AI MAX+ 395 machine (128\,GB unified memory, ROCm 7.2.4, XRT 2.25.37) in a single container. We use 1K and 2K as shorthand for 1024$^2$ and 2048$^2$.
+To reduce cold-disk-read variance, SGLang cold-start runs read the DiT weight file from tmpfs (\code{/dev/shm}) and we prime the OS page cache for TE/VAE before each run, while still starting a fresh process per run; Tandem reads the aligned pack from the page cache.
+We report medians, ranges, and per-run distributions, and we did not measure package power or clock frequencies.
+All experiments use the Comfy-Org W8A8 ConvRot quantized DiT and TE weights and the fp16 VAE (Section~\ref{sec:model}); we do not evaluate the bf16 checkpoint, and we use 6 sampling steps and seed 42 unless noted.
+The primary end-to-end comparison uses a 5-prompt subset (prompts p01, p03, p08, p15, p20) $\times$ 3 seeds at both resolutions (15 fresh-process cold starts per engine at 2048$^2$; at 1024$^2$, 15 Tandem runs and 7 SGLang runs: p01 seeds 42--44; p03, p08, p15, p20 seed 42).
+A \emph{cold start} here means a fresh process from launch to PNG on disk with the OS page cache warm for both engines (the state after a previous run); SGLang's load path still reads and copies weights into HIP allocations on every run, whereas \sys{} maps the pack and faults it in. In page-cache-cold sensitivity runs (earlier build), \sys{} took 57.17\,s at 2048$^2$ (DiT/TE \code{hipHostRegister} 16.2 + 12.7\,s) and 56.29\,s total (56.9\,s wall) at 1024$^2$ versus 28.6\,s and 8.9\,s with a warm page cache; SGLang's first cold-cache 2048$^2$ run took 311.66\,s including 47.3\,s of one-time JIT (about 264\,s excluding JIT).
+The broader evaluation uses 20 prompts (a mix of scenes, objects, portraits, and styles) $\times$ 3 seeds (42, 43, 44) $\times$ 2 resolutions (1024$^2$ and 2048$^2$), i.e., 120 runs of \sys{}.
+SGLang's diffusion pipeline defaults to \code{min\_generation\_area=2048$^2$}, which generates 1024$^2$ requests at 2048$^2$ and downsamples with LANCZOS; for the 1024$^2$ comparison we set the per-request \code{min\_generation\_area=1024$^2$} (supported by the MiniMax-H3 image sampling parameters), so SGLang generates directly at 1024$^2$ with no resize.
+\sys{} uses dual-engine at both resolutions through the M=1280/M=4352 buckets; SGLang uses int8 ConvRot, \code{component\_residency=all=resident}, \code{warmup\_mode=off}, and profiling disabled (version/image in Appendix~\ref{app:repro}).
+For every run we record wall time, stderr-parsed stage times, return code, output size, and SHA-256, and we decode every PNG with Pillow after the run sets.
+Stage timers can overlap (TE encode includes pinning and runs concurrently with DiT loading; VAE preparation overlaps denoising), so wall time is authoritative.
+
+\subsection{End-to-end results}
+\label{sec:e2e}
+Table~\ref{tab:primary} reports the primary comparison on the 5-prompt subset at both resolutions.
+At 2048$^2$, \sys{} reduces cold-start wall time from 135.53\,s to 30.28\,s (4.48$\times$), denoising from 35.83\,s to 26.76\,s (1.34$\times$), and VAE decoding from 3.67\,s to 1.60\,s (2.29$\times$).
+The largest gap is model loading and startup: the overlapping TE/DiT load timers total about 2.0\,s versus 95.0\,s of non-generation time (per-run range 60.4--109.0\,s; about 20\,s Python startup/import, 64\,s pipeline setup and weight loading, 1\,s shutdown, plus per-run setup/save).
+The generation segment is 29.97\,s versus 41.40\,s (1.38$\times$, not a pure compute comparison).
+The TE encode is slightly slower in \sys{} (1.09\,s vs 0.91\,s) because the reported time includes pinning 27\,GB of TE weights; the actual GPU compute is about 0.2\,s.
+
+\textbf{Measurement variance.}
+SGLang cold-start wall varies across runs (103.1--152.1\,s at 2048$^2$); we report medians and full ranges and treat sub-second differences as host variance.
+A separate 3-run lighthouse check gives Tandem 30.42\,s wall / 26.98\,s denoise / 1.66\,s VAE versus SGLang 125.92\,s / 35.02\,s / 3.40\,s, consistent with the subset medians.
+The 20-prompt matrix (Table~\ref{tab:matrix}) gives 2048$^2$ medians of 30.24\,s wall and 26.75\,s denoise, within 0.1\,s of the subset medians.
+
+At 1024$^2$, both engines generate directly at 1024$^2$: SGLang receives the per-request \code{min\_generation\_area=1024$^2$} override (no resize), and \sys{} uses its dual 1K bucket (M=1280, seq\_len=1088 padded to 1280).
+In the fresh-process cold-start protocol, \sys{} completes in 8.94\,s (15-run median), whereas SGLang takes 111.31\,s (median of seven cold-start runs across the five prompts; range 80.4--166.2\,s), a 12.46$\times$ wall ratio.
+SGLang's cold-start wall is load-dominated: its stage medians are generated 26.01\,s, denoise 24.55\,s (per-run range 16.90--29.47\,s), and VAE 0.75\,s; a fresh process pays a one-time AITer attention import/JIT of about 3.1\,s (server logs: first request 11.47\,s vs subsequent 8.13--8.46\,s), and the run-to-run spread reflects host load. Non-generation time is 82.0\,s median versus 95.0\,s at 2048$^2$.
+\sys{}'s dual 1K medians are generated 8.63\,s, denoise 6.81\,s, and VAE 0.33\,s: its denoise is 3.60$\times$ faster and its VAE is 2.26$\times$ faster.
+\textbf{Steady-state caveat.}
+The 3.60$\times$ denoise ratio is a cold-start per-process ratio and includes SGLang's one-time attention import/JIT; a reused-process diagnostic (15 requests, not part of the cold-start protocol; \code{paper/sglang\_runs\_warm\_server\_1k/}) measured 8.33\,s steady-state 1K denoise, i.e., \sys{}'s 6.81\,s is 1.22$\times$ faster on compute alone.
+The 12.46$\times$ wall ratio is not a resolution-scaling factor: SGLang's non-generation time is 82.0\,s at 1024$^2$ versus 95.0\,s at 2048$^2$, so the wall ratio is dominated by SGLang's fixed load/startup time; stage medians isolate the compute comparison.
+The generated-stage row is not a pure compute comparison: \sys{}'s \code{total\_s} includes DiT load and TE encode (mostly pinning), while SGLang's excludes model load.
+Across both resolutions, \sys{} is faster on wall time, the generated stage, denoise, and VAE; the only stage where SGLang is faster is TE encode at both resolutions (0.91 vs 1.09\,s at 2048$^2$; 0.61 vs 1.09\,s at 1024$^2$), because \sys{}'s TE timer includes pinning 27\,GB of TE weights (actual TE compute about 0.2\,s).
+SGLang cold-start wall varies widely (103.1--152.1\,s at 2048$^2$ and 80.4--166.2\,s at 1024$^2$) due to weight loading and host state; stage medians isolate the compute comparison.
+
+\begin{table}[!t]
+\centering
+\small
+\caption{Primary comparison on the 5-prompt subset (p01, p03, p08, p15, p20) $\times$ 3 seeds $\times$ 2 resolutions, medians of fresh-process cold starts. Tandem uses dual-engine at both resolutions (15 runs each). SGLang 2048$^2$ is 15 cold-start runs; SGLang 1024$^2$ is 7 cold-start runs (p01 seeds 42--44; p03, p08, p15, p20 seed 42; $^\ddagger$) with the per-request \code{min\_generation\_area=1024$^2$} override so it generates directly at 1024$^2$ (no resize). Tandem cells are the 15-run subset of the 20-prompt matrix. Both columns are medians of fresh-process cold starts; we report min--max ranges across runs (ratios use unrounded medians). ``Generated stage'' is not a pure compute comparison: Tandem's \code{total\_s} includes DiT load and TE encode, while SGLang's \code{Pixel data generated successfully} excludes model load. Load/startup definitions differ: Tandem is the sum of overlapping TE/DiT load timers (1.97--2.03\,s; wall minus \code{total\_s} is $\sim$0.3\,s), SGLang is wall minus generation (includes Python startup, pipeline setup, weight loading, save/shutdown). $^\ddagger$ = SGLang 1024$^2$ cells (7 runs).}
+\label{tab:primary}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{1024$^2$} & \multicolumn{2}{c}{2048$^2$} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Metric & \sys{} & SGLang & \sys{} & SGLang \\
+\midrule
+Wall (s) & 8.94 & 111.31$^\ddagger$ & 30.28 & 135.53 \\
+Wall range (s) & 8.79--9.14 & 80.4--166.2 & 30.01--31.10 & 103.1--152.1 \\
+Generated stage (s) & 8.63 & 26.01$^\ddagger$ & 29.97 & 41.40 \\
+Denoise (s) & 6.81 & 24.55$^\ddagger$ & 26.76 & 35.83 \\
+Denoise range (s) & 6.70--6.99 & 16.90--29.47 & 26.57--27.61 & 35.24--39.69 \\
+VAE decode (s) & 0.33 & 0.75$^\ddagger$ & 1.60 & 3.67 \\
+TE encode (s) & 1.09 & 0.61$^\ddagger$ & 1.09 & 0.91 \\
+Load/startup (s, defs differ) & $\sim$2.0 & 82.0$^\ddagger$ & $\sim$2.0 & 95.0 \\
+\midrule
+Cold-start wall speedup & \multicolumn{2}{c}{12.46$\times^\ddagger$} & \multicolumn{2}{c}{4.48$\times$} \\
+Denoise speedup & \multicolumn{2}{c}{3.60$\times^\ddagger$} & \multicolumn{2}{c}{1.34$\times$} \\
+VAE speedup & \multicolumn{2}{c}{2.26$\times^\ddagger$} & \multicolumn{2}{c}{2.29$\times$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig_timeline.pdf}
+\caption{Measured per-block execution sequence at 2048$^2$ (one profiled run; 300 block instances). Bars are the measured \code{profile\_ms} divided by 300; linear bars are annotated with the iGPU/NPU N split. The sequence totals 88.6\,ms per block, 4.43\,s per denoising step, and 26.58\,s for six steps.}
+\label{fig:timeline}
+\end{figure}
+
+Figure~\ref{fig:timeline} shows the measured per-block operation sequence, and Table~\ref{tab:matrix} summarizes the 20-prompt matrix.
+Both resolutions use the dual-engine path through the bucket table: 1024$^2$ uses the M=1280 bucket (seq\_len=1088 padded to 1280) and 2048$^2$ uses M=4352, both with the same calibrated N splits; other shapes with rows at least the threshold and no bucket/stream select \igpu-only with a logged reason, while smaller rows or an unset build are silent iGPU-only.
+All 120 runs succeeded; after the matrix we decoded every output PNG with Pillow and confirmed valid RGB images.
+The median wall time is 8.93\,s at 1024$^2$ (median denoise 6.82\,s) and 30.24\,s at 2048$^2$ (median denoise 26.75\,s), with small per-prompt spread (min--max 8.79--9.31\,s and 29.87--31.10\,s; per-prompt medians 8.84--9.05\,s and 30.05--30.84\,s), indicating that cost is dominated by fixed model geometry rather than prompt content.
+Table~\ref{tab:sglang-default} reports the SGLang 1024$^2$ pipeline default: with \code{min\_generation\_area=2048$^2$} (no override), all 15 SGLang 1024$^2$ runs generated at 2048$^2$ and resized with LANCZOS (medians 140.19\,s wall, 40.96\,s generated, 35.81\,s denoise, 3.55\,s VAE); that 2K-scale work is why the default is not used for the 1024$^2$ comparison.
+
+\begin{table}[!t]
+\centering
+\small
+\caption{20-prompt $\times$ 3-seed $\times$ 2-resolution evaluation of \sys{} (120 runs, all successful). Values are medians (mean in parentheses where shown) over all prompts and seeds; stages are parsed from engine logs. TE encode includes pinning 27\,GB of TE weights and overlaps DiT loading, so its median varies (1.08--1.10\,s across run sets; per-run 1.04--1.14\,s) with host memory state; wall time is authoritative.}
+\label{tab:matrix}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Metric & 1024$^2$ (dual) & 2048$^2$ (dual) \\
+\midrule
+Wall (s) & 8.93 (8.95) & 30.24 (30.32) \\
+Denoise (s) & 6.82 (6.84) & 26.75 (26.84) \\
+VAE decode (s) & 0.33 & 1.60 \\
+TE encode (s) & 1.08 & 1.08 \\
+DiT load (s) & 0.89 & 0.95 \\
+Runs OK & 60/60 & 60/60 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!t]
+\centering
+\small
+\caption{SGLang 1024$^2$ pipeline default (no override; generates at 2048$^2$ and resizes with LANCZOS, 15 runs) versus direct 1024$^2$ generation with \code{min\_generation\_area=1048576} (7 cold-start runs, Table~\ref{tab:primary}). Medians. The default performs 2K-scale work and is not used in the 1024$^2$ comparison.}
+\label{tab:sglang-default}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Metric & Direct 1024$^2$ & Default 2048$^2$+resize \\
+\midrule
+Wall (s) & 111.31 & 140.19 \\
+Generated stage (s) & 26.01 & 40.96 \\
+Denoise (s) & 24.55 & 35.81 \\
+VAE decode (s) & 0.75 & 3.55 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Quality and determinism}
+\label{sec:quality}
+We measure run-to-run determinism and matched-initial-latent quality.
+On the 2048$^2$ lighthouse prompt, \sys{} is bit-identical across eight runs of the raw-int32 build (three logged runs plus five earlier runs; MD5 \code{326bea...}); the earlier bf16-output build was also bit-identical across six runs but produced MD5 \code{d2678d...} because of its 1-ulp epilogue.
+SGLang itself exhibits two hash clusters: the three baseline runs and the later validation runs fall in \code{1bdeb9...}, while the profiling run and two earlier runs fall in \code{6902f189...}; the inter-cluster PSNR is 31.62\,dB.
+The PSNR between \sys{} and SGLang with the same initial latent is 29.42\,dB (MSE 74.39), with a block-level median of 40.19\,dB, p10 of 28.32\,dB, 2.7\% of blocks below 20\,dB, channel bias $\le$ 0.27, gradient correlation 0.89, SSIM 0.966, and LPIPS 0.035.
+The difference is concentrated in high-frequency blocks sensitive to sampler amplification of int8 quantization and implementation ordering, not a systematic implementation error; the 29.42\,dB cross-implementation value is comparable to SGLang's own 31.62\,dB run-to-run cluster difference.
+To avoid relying on one prompt, we also inject SGLang's initial latent into \sys{} for the five subset prompts (seed 42) at both resolutions.
+At 2048$^2$, PSNR is 22.10\,dB mean (median 21.08, range 18.58--29.75), mean of per-prompt block medians 28.95\,dB, gradient correlation 0.59, SSIM 0.805, and LPIPS 0.171; at 1024$^2$, PSNR is 20.64\,dB mean (median 20.12, range 17.55--24.26), mean of per-prompt block medians 24.85\,dB, gradient correlation 0.66, SSIM 0.769, and LPIPS 0.145.
+Without latent matching, the same pairs at 2048$^2$/1024$^2$ give 9.19/10.60\,dB mean, gradient correlation 0.01/0.02, SSIM 0.290/0.208, and LPIPS 0.740/0.694.
+For most prompts the matched pairs are consistent with shared scene and composition (Figure~\ref{fig:qual}); the hardest cases are p20 at 2048$^2$ (18.58\,dB, block median 21.3\,dB, gradient correlation 0.37, SSIM 0.644, LPIPS 0.307, 40.3\% of blocks below 20\,dB) and p15 at 2048$^2$ (18.70\,dB, block median 23.4\,dB, gradient correlation 0.34, SSIM 0.700, LPIPS 0.240, 33.8\% of blocks below 20\,dB), while at 1024$^2$ p01 is lowest at 17.55\,dB and p08/p20 reach 24.26/22.39\,dB.
+Pixel PSNR is thus prompt-sensitive; the mean gradient correlation 0.59--0.66 should not be read as uniform across prompts.
+The dual and \igpu-only paths are bit-exact: the NPU writes raw int32 accumulators and the \igpu{} consumer applies the same single-rounding \code{bf16(acc * xs * ws)} epilogue as the \igpu{} GEMM.
+\code{dual-check} reports zero mismatches on all four M=512 projection slices (qkv/out/fc1/fc2, including the split consumers), and end-to-end 1024$^2$ and 2048$^2$ lighthouse runs produce identical MD5s for dual and \igpu-only; each path is also bit-identical across its repeats.
+This removes the earlier 1-ulp NPU-epilogue difference and the power-of-two activation-scale restriction; dual vs.\ \igpu-only now differs only in scheduling and timing.
+All 120 \sys{} outputs and all 22 SGLang outputs (15 cold-start 2048$^2$ runs plus 7 cold-start 1024$^2$ runs) decode as valid RGB PNGs (recorded in \code{paper/outputs\_check.json}).
+A bf16 reference is not available in this study; the matched-latent comparison is between two int8 implementations, and absolute fidelity to bf16 remains open.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig_qual.pdf}
+\caption{Qualitative matched-latent comparison at 2048$^2$ (SGLang int8 vs Tandem; same initial latent). Rows: lighthouse prompt, p08 (best subset), p20 (hardest subset). Right: $4\times$ amplified absolute difference. Lighthouse and p08 differ mainly in fine detail and color; p20 (18.58\,dB, SSIM 0.644) shows larger structural deviations.}
+\label{fig:qual}
+\end{figure}
+
+\subsection{Ablations and profiling}
+\label{sec:ablations}
+Table~\ref{tab:ablations} summarizes the key ablations (each on the same prompt/shape, with paired runs where possible; kernel-only rows are labeled).
+The zero-copy pack reduces TE+DiT load from about 3.5\,s (copied/unregistered path in an earlier build) to 1.97\,s in the lighthouse validation (1.08\,s TE encode including pinning plus 0.89\,s DiT load; 2.03\,s median over the 15-run subset) and removes most of the gap to SGLang's load path.
+In a paired ablation on the 2K lighthouse prompt (3 alternating runs per arm; \code{paper/dual\_ab/}; Figure~\ref{fig:ablation}), dual-engine execution reduces median wall time from 37.23\,s to 30.84\,s and denoise from 34.08\,s to 27.10\,s. The median wall and median denoise come from different runs: the median-denoise saving is 6.98\,s, while the median-wall run has denoise 27.29\,s (saving 6.79\,s), matching the 6.39\,s wall saving plus the 0.39\,s higher median DiT load (0.51$\to$0.90\,s; 0.01\,s rounding). One dual wall repeat was page-cache cold (TE encode 170\,s; median unaffected); its denoise was 26.75\,s and its output identical. All six 2K outputs (three dual, three \igpu-only) share the same MD5. The ablation uses the engine's own seeded latent while the quality pair reuses SGLang's latent, so the two image sets have different MD5s.
+At 1024$^2$, a paired ablation (p01, seed 42, 3 alternating runs per arm; \code{paper/dual\_ab\_1k/}) reduces median wall from 10.66\,s to 9.13\,s (1.17$\times$) and denoise from 8.84\,s to 6.95\,s (1.27$\times$); median DiT load rises 0.47$\to$0.84\,s for NPU streams, and all six outputs share the same MD5.
+The raw-int32 NPU epilogue is associated with +1.07\,s at 2048$^2$ (bf16-output 25.68\,s $\to$ raw-int32 26.75\,s denoise) and $-0.11$\,s at 1024$^2$ (6.93 $\to$ 6.82\,s, within noise) in unpaired comparisons against the earlier bf16-output build (the 1K value is from the earlier matrix), while giving bit-exact dual/iGPU parity and arbitrary \code{xs}; the earlier bf16-output design had a 1-ulp epilogue difference and a power-of-two \code{xs} restriction.
+The fused elementwise kernels reduce kernel time by 35--40\% (modulate+rotq 727$\to$433\,ms, $-40.4$\%; silu\_mul\_rotq 866.7$\to$565.4\,ms, $-34.8$\%); VAE decode is 1.60\,s in the 2K matrix (1.66\,s in the lighthouse validation) versus 3.67\,s for SGLang.
+Profiling overhead is negligible: a single \sys{} \code{H3\_PROFILE=1} run gives 30.23\,s external wall / 26.58\,s denoise (log \code{total\_ms} 29.95\,s) versus the 3-run lighthouse median 30.42\,s / 26.98\,s (noise-level); the SGLang baseline had profiling disabled, and enabling it added 14.1\,s of trace export (wall +7.7\,s; compute stages unchanged).
+\textbf{Split sensitivity.}
+A 1K sweep changing one bucket split at a time around the default (p01, seed 42, paired runs) gave qkv 6656 6.84--6.90\,s, qkv 7680 7.04--7.10\,s, fc1 8448 6.84--6.98\,s, fc2 1664 7.12--7.20\,s, and out 1536 6.97--7.10\,s denoise versus base 6.92--6.96\,s. The default splits sit near a flat optimum; runtime auto-tuning was rejected because the gain is within noise and would add jitter and break bit-reproducibility.
+
+\begin{table}[!t]
+\centering
+\small
+\caption{Selected ablations (2048$^2$, 6 steps, seed 42, lighthouse prompt unless noted). Numbers are from paired A/B runs where available; see text for variance. Kernel-only rows are marked. In the 2K N-split row, medians come from different runs: median-denoise saving is 6.98\,s, while the median-wall run's denoise is 27.29\,s (saving 6.79\,s), matching the 6.39\,s wall saving plus the 0.39\,s higher median DiT load (0.51$\to$0.90\,s; 0.01\,s rounding). The raw-int32 row compares the earlier bf16-output build with the raw-int32 build on the same shapes.}
+\label{tab:ablations}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Change & Before & After & Effect \\
+\midrule
+Aligned pack + mmap/pin (load timers, earlier build) & $\sim$3.5\,s & 1.97\,s & $-1.5$\,s \\
+Dual-engine N-split (denoise, 2K) & 34.08\,s & 27.10\,s & $-6.98$\,s (1.26$\times$) \\
+Dual-engine N-split (wall, 1K paired) & 10.66\,s & 9.13\,s & $-1.53$\,s (1.17$\times$) \\
+Dual-engine N-split (denoise, 1K paired) & 8.84\,s & 6.95\,s & $-1.89$\,s (1.27$\times$) \\
+Raw-int32 NPU epilogue (denoise, 2K) & 25.68\,s & 26.75\,s & $+1.07$\,s (bit-exact) \\
+Raw-int32 NPU epilogue (denoise, 1K) & 6.93\,s & 6.82\,s & $-0.11$\,s (bit-exact) \\
+\code{silu\_mul\_rotq} 4-col (kernel-only) & 866.7\,ms & 565.4\,ms & $-34.8$\% \\
+\code{modulate\_rotq} fusion (kernel-only) & 727\,ms & 433\,ms & $-40.4$\% \\
+\code{H3\_PROFILE=1} (wall, single vs 3-run median) & 30.42\,s & 30.23\,s & noise \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig_ablation.pdf}
+\caption{Paired dual-engine ablation at 1024$^2$ and 2048$^2$ (3 alternating runs per arm; all outputs share the same MD5). Left: cold-start wall time; right: denoise time. Dual-engine execution reduces 2048$^2$ denoise from 34.08\,s to 27.10\,s (1.26$\times$) and 1024$^2$ denoise from 8.84\,s to 6.95\,s (1.27$\times$).}
+\label{fig:ablation}
+\end{figure}
+
+\subsection{Cross-shape microbenchmarks}
+\label{sec:cross}
+To test whether the kernels generalize beyond H3's exact shapes, we benchmark int8 GEMM on H3 projections, LLM-like prefill/decode shapes, and bf16 shapes.
+Figure~\ref{fig:cross} reports the results.
+The \igpu{} int8 kernel reaches 34.9--36.0\,TOPS on the H3 2K shapes and 22.9--31.0\,TOPS on LLM-like prefill shapes; it drops to 3.8--6.6\,TOPS at $M=32$ and 0.2\,TOPS at $M=1$, where launch and tile underutilization dominate. The generic bf16 kernel reaches 14.3\,TF on large shapes, about 27\% of the 53.9\,TF register-operand peak, because it uses LDS-resident operands and lacks the specialized register staging of the int8 kernel.
+On the four H3 N-slice shapes measured in isolation, the NPU int8 kernel delivers 16.2--23.0\,TOPS wall throughput (18.0--25.7\,TOPS kernel-only; resident-B for qkv/fc1, streaming-B for out/fc2); the full-qkv single-engine benchmark reaches 25.8\,TOPS (38.98\,ms; 24.7\,TOPS on the unpadded M=4160 basis). The NPU requires M and K padded to the compiled instruction stream; the figure's NPU rows use padded M/K (exact NPU M/K/N values are in \code{paper/logs/npu\_slices.log}; iGPU shapes are in \code{paper/benchmarks/cross\_shapes.json}). The 1024$^2$ bucket pads seq\_len=1088 to M=1280 (17.6\% padding), which lowers the 1K bucket's useful rate relative to its padded rate.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig_cross.pdf}
+\caption{Cross-shape throughput of the \igpu{} int8, NPU int8, and \igpu{} bf16 GEMM kernels. Left: iGPU int8 (blue) on H3 shapes, LLM-like prefill/decode shapes, and NPU int8 N-slices (orange, padded M/K); dashed lines mark the iGPU peak (40.7\,TOPS) and full-shape NPU rate (25.8\,TOPS). The H3 NPU slices are measured in isolation at 16.2--23.0\,TOPS wall (18.0--25.7 kernel-only); exact NPU M/K/N values are in \code{paper/logs/npu\_slices.log}. Right: iGPU bf16 GEMM on large MLP shapes (13.1--14.3\,TF), about 27\% of the 53.9\,TF register-operand reference.}
+\label{fig:cross}
+\end{figure}
+
+\subsection{Roofline and component breakdown}
+\label{sec:roofline}
+Table~\ref{tab:breakdown} decomposes the 2K denoise into per-block-instance components (300 instances; from one profiled run, with unprofiled runs matching within noise).
+Linear layers account for 70.3\% of the time and sustain 51.5\,TOPS effective in-model; attention accounts for 20.3\% at 27.3\,TF; elementwise operations account for 8.8\%; the remaining 0.6\% is launch/synchronization overhead.
+
+\begin{table}[!t]
+\centering
+\small
+\caption{Per-block-instance denoise breakdown at 2048$^2$, 6 steps (300 instances). Throughput is computed from the H3 operation counts; linear throughput is measured in-model, and the reference range combines measurements from different builds and kernels (not a strict lower bound).}
+\label{tab:breakdown}
+\begin{tabular}{@{}lrrp{6.2cm}@{}}
+\toprule
+Component & ms/inst. & Share & Measured throughput / note \\
+\midrule
+int8 GEMM (iGPU+NPU) & 62.3 & 70.3\% & 51.5\,TOPS effective in-model (reference range 50.2--55.7\,TOPS) \\
+bf16 attention & 18.02 & 20.3\% & 27.3\,TF (51\% of 53.9\,TF register-operand microbench.) \\
+elementwise & 7.76 & 8.8\% & 89\,GB/s aggregate; silu\_rotq 157\,GB/s kernel-only (137 in-model) \\
+other/launch & 0.55 & 0.6\% & sync/launch residual \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+For the 2048$^2$, 6-step workload, the total arithmetic is 962\,TFLOP int8 for linear layers and 147.6\,TFLOP bf16 for attention (56 heads $\times$ 128 inner dim), and total memory traffic is about 333\,GB (126\,GB of weight reads: 21.0\,GB DiT file $\times$ 6 steps; the 19.27\,GB payload alone would be 115.6\,GB. Plus 207\,GB of elementwise activation traffic, about 0.69\,GB per block-instance).
+At the measured 241\,GB/s, memory traffic alone would take 1.4\,s, so denoising is compute-bound, not bandwidth-bound; the 207\,GB elementwise traffic over 2.33\,s is about 89\,GB/s aggregate, and \code{silu\_rotq} moves 88.6\,GB in 565.4\,ms kernel-only (157\,GB/s; 647.8\,ms / 137\,GB/s in-model).
+The NPU output-drain copy estimate uses the padded M=4352 slice (102\,GB at 13.5\,GB/s $\approx$ 7.6\,s); the unpadded M=4160 equivalent is 97.8\,GB.
+For reference, combining the dedicated qkv peak (40.7\,TOPS) with the earlier-kernel retention factors (95\%/69\%) and the NPU full-qkv useful rate (24.7\,TOPS) gives 55.7\,TOPS for linear layers; combining the release four-projection range (34.9--36.0\,TOPS) with the same factors gives 50.2--51.2\,TOPS.
+Using 26.8\,TF for attention ($147.6/26.8 = 5.51$\,s, conservative versus 27.3\,TF in-model) and 2.33\,s for elementwise, the linear term is 17.3\,s at 55.7\,TOPS and 19.2\,s at 50.2\,TOPS; the references total 25.1--27.0\,s, bracketing the 26.98\,s lighthouse median (26.75\,s matrix median; 26.58\,s profiled run).
+Because the reference terms come from different builds, kernels, and splits, and the retention factors were measured only on qkv and not re-measured for the release binary (they are used as design guidance for fc1/fc2/out), we treat this range as a sanity reference rather than a strict lower bound; the residual gap lies in the raw-int32 epilogue and \igpu{} consumer, attention's dataflow structure, and linear-layer padding/contention.
+
+\subsection{Negative results and lessons}
+\label{sec:negative}
+Many plausible optimizations did not help; we report them to save future work.
+On attention, 2 blocks/CU is blocked by 211 VGPRs (the limit is 128); V-split, 16-warp aliasing, FULL/TAIL templates, KT=48/64, and QK/softmax software pipelining were slower (the last by 2.9\%).
+On the NPU, kt=384 lost 29\% due to the single-depth 64\,KB L1; kt=896, tile\_n=32/128, and m\_chunk=2 were slower; C\_DEPTH=4 failed compilation and C\_DEPTH=1 hung; CT\_K=256 exceeded the DMA descriptor limit; and a Q-tile pipeline lost to dispatch overhead (10--13\,ms per call).
+For the VAE, BK=64 exceeded the 64\,KB LDS budget, and NPU bf16 slices were rejected because packing 840\,MB of weights at 42\,MB/s would take about 20\,s for a 0.4\,s gain and would break bit-exactness.
+For elementwise kernels, a four-column modulation kernel was 0.9\% slower because the kernel is already bandwidth-saturated, and a warp-local Hadamard butterfly was not bit-exact and gave no speedup.
+For the 1K dual split, the one-at-a-time sweep in Section~\ref{sec:ablations} showed gains within noise; we kept the fixed calibrated splits rather than adding runtime auto-tuning.
+
+\section{Discussion and Limitations}
+\label{sec:discussion}
+\paragraph{Portability.}
+The design is specific to the 395's unified memory, RDNA 3.5 WMMA, and XDNA~2 scratchpad hierarchy; numbers should not be extrapolated to discrete GPUs or other NPUs without re-measuring.
+The engine falls back to \igpu-only execution if NPU instruction streams for a requested shape are missing; the released build includes M=1280 (1024$^2$) and M=4352 (2048$^2$) buckets, so both evaluated resolutions use the dual path, while other resolutions with rows at least the threshold and no bucket/stream select \igpu-only with a logged reason (smaller rows or an unset build are silent).
+\paragraph{Model and license.}
+The MiniMax-H3-Image Community License~\cite{minimaxh3} restricts the Applicable Territory (excluding the EU, UK, Republic of Korea, and USA), requires notices and modification statements for redistribution, and imposes conditions on hosted services and revenue.
+The original code in this work is provided under MITNC-1.1 (source-available; IRON-derived files in \code{npu/iron\_i8/} remain Apache-2.0); model weights are not included and remain governed by the model license.
+The aligned pack is a modified model derivative and is distributed with the license, NOTICE, MODIFICATIONS, and checksums; users who need standard safetensors can restore the contiguous layout with the provided tool.
+{\sloppy
+\paragraph{Reproducibility and artifact.}
+All measurements are tied to a single machine, ROCm/XRT/IRON versions, and host load; we report medians and note that host load can cause 10--20\% variance for Tandem compute stages, while SGLang cold-start wall time (load-dominated) varies much more (103.1--152.1\,s at 2048$^2$, 80.4--166.2\,s at 1024$^2$).
+The evaluation scripts, prompt lists, analysis scripts, aggregated JSONL results, quality/output-check JSONs, sanitized headline logs, benchmark configs, and documentation are included in the artifact package under MITNC-1.1 (source-available); the public repository is \url{https://github.com/outerarc-ai/tandem}.
+The aligned model pack and config are distributed separately under the MiniMax-H3-Image Community License with \code{LICENSE}, \code{NOTICE}, \code{MODIFICATIONS.md}, and \code{checksums.sha256}; the ModelScope repository is \url{https://www.modelscope.cn/models/sai200711242/MiniMax-H3-Image-Tandem-W8A8-Aligned}.
+The lighthouse PNG pair (\code{paper/quality\_pair/}) is included so the headline quality metrics can be recomputed; the 5-prompt matched/unmatched PNG pairs are not committed (metrics are committed as JSON and scripts are included), and Figure~\ref{fig:qual}'s p08/p20 panels require those uncommitted inputs. Model weights and the full generated image sets are not committed.
+Tables~\ref{tab:primary}, \ref{tab:matrix}, \ref{tab:sglang-default}, \ref{tab:ablations}, and \ref{tab:breakdown}, Figure~\ref{fig:cross}, and the software versions in Table~\ref{tab:versions} are generated from the committed data/logs; the single-prompt lighthouse check is taken from the logged runs.
+\par}
+\paragraph{Threats to validity.}
+Both resolutions use dual M=1280/M=4352 buckets; SGLang 1K uses the direct 1024$^2$ override, and its 1K wall ratio is load-dominated as discussed in Section~\ref{sec:e2e}.
+SGLang and Tandem cold-start runs were collected in separate sessions; we report medians and full ranges, and we do not use a warm server as the primary comparison.
+The 1K SGLang baseline shows high run-to-run variance (16.90--29.47\,s denoise); we therefore report the cold-start median ratio (3.60$\times$) and the reused-process steady-state diagnostic (8.33\,s, 1.22$\times$) side by side.
+Quality is measured against SGLang int8 rather than a bf16 reference; while the block-level analysis, matched-latent subset (20.64/22.10\,dB mean PSNR at 1024$^2$/2048$^2$, gradient correlation 0.66/0.59 vs 0.02/0.01 unmatched; p20/p15 are the hardest cases at 2048$^2$: 18.58/18.70\,dB), perceptual metrics, and determinism checks indicate mostly same-content outputs with high-frequency differences, absolute fidelity to bf16 is not established here.
+Dual and \igpu-only outputs are bit-identical (same MD5 at both resolutions; \code{dual-check} zero mismatches on all four M=512 projection slices), so the comparison no longer carries an epilogue rounding difference.
+All experiments are single-request (batch size 1) cold-start latency measurements; SGLang's multi-request batching and server throughput are out of scope.
+Cold-start wall includes SGLang's per-process reload of 46\,GB of weights; a persistent warm SGLang server would narrow the wall gap.
+A reused-process diagnostic measured 8.33\,s steady-state 1K denoise (vs \sys{}'s 6.81\,s, 1.22$\times$); the primary comparison remains the cold-start protocol, and a 2K warm-server diagnostic from an earlier build is not used as the primary comparison.
+
+\paragraph{Future work.}
+Measuring a bf16 reference for quality, adding NPU buckets for more resolutions, exploring higher-throughput attention dataflows, evaluating multi-request serving, and applying the dual-engine pattern to other diffusion transformers are natural next steps.
+
+\section{Conclusion}
+\label{sec:conclusion}
+\sys{} shows that a unified-memory APU can run a 48.1\,GB image-generation model with low cold-start latency and competitive denoising performance when the \igpu{} and NPU are co-designed rather than treated as alternatives.
+Zero-copy aligned weight loading removes the Python/copy bottleneck; tuned int8 GEMM and WMMA attention reach 34.9--36.0\,TOPS int8 and 29.0\,TF bf16 on the \igpu{}; an int8 NPU kernel (resident-B for qkv/fc1, streaming B for out/fc2) adds useful throughput; and contention-aware N-split scheduling with a single-rounding raw-int32 epilogue combines the two engines bit-exactly and bit-reproducibly across repeated runs of a given build.
+On MiniMax-H3-Image, \sys{} is 4.48$\times$ faster in cold-start wall time at 2048$^2$ (1.34$\times$ denoise, 2.29$\times$ VAE) and 12.46$\times$ at 1024$^2$ (3.60$\times$ cold-start denoise, 1.22$\times$ steady-state; 2.26$\times$ VAE) than the SGLang int8 baseline; its measured 2048$^2$ denoise is accounted for by a component breakdown of 70.3\% linear layers (51.5\,TOPS effective), 20.3\% attention (27.3\,TF), 8.8\% elementwise, and 0.6\% other/launch.
+
+\begin{thebibliography}{99}
+\small
+\bibitem{minimaxh3}
+MiniMax.
+\newblock MiniMax-H3-Image model card.
+\newblock ModelScope, \url{https://www.modelscope.cn/models/MiniMax/MiniMax-H3-Image}, 2026.
+
+\bibitem{comfyh3}
+Comfy-Org.
+\newblock MiniMax-H3-Image W8A8 ConvRot weights.
+\newblock ModelScope, \url{https://www.modelscope.cn/models/Comfy-Org/MiniMax-H3-Image}, 2026.
+
+\bibitem{sglang}
+L.~Zheng, L.~Yin, Z.~Xie, et al.
+\newblock SGLang: Efficient execution of structured language model programs.
+\newblock In \emph{NeurIPS}, 2024. arXiv:2312.07104.
+
+\bibitem{diffusers}
+P.~von Platen, S.~Patil, A.~Lozhkov, P.~Cuenca, N.~Lambert, K.~Rasul, M.~Davaadorj, and T.~Wolf.
+\newblock Diffusers: State-of-the-art diffusion models.
+\newblock \url{https://github.com/huggingface/diffusers}, 2022.
+
+\bibitem{flashattn}
+T.~Dao, D.~Y. Fu, S.~Ermon, A.~Rudra, and C.~R\'e.
+\newblock FlashAttention: Fast and memory-efficient exact attention with IO-awareness.
+\newblock In \emph{NeurIPS}, 2022.
+
+\bibitem{flashattn2}
+T.~Dao.
+\newblock FlashAttention-2: Faster attention with better parallelism and work partitioning.
+\newblock In \emph{ICLR}, 2024. arXiv:2307.08691.
+
+\bibitem{sageattention}
+J.~Zhang, H.~Huang, D.~Zhang, Z.~Zhu, J.~Zhang, J.~Wang, Y.~Feng, J.~Chen, Y.~Fu, X.~Li, et al.
+\newblock SageAttention: Accurate 8-bit attention for plug-and-play inference acceleration of diffusion models.
+\newblock In \emph{ICLR}, 2025. arXiv:2410.02367.
+
+\bibitem{quarot}
+S.~Ashkboos, A.~Mohtashami, M.~L. Croci, et al.
+\newblock QuaRot: Outlier-free 4-bit inference in rotated LLMs.
+\newblock In \emph{NeurIPS}, 2024.
+
+\bibitem{spinquant}
+Z.~Liu, C.~Zhao, I.~Fedorov, et al.
+\newblock SpinQuant: LLM quantization with learned rotations.
+\newblock In \emph{ICLR}, 2025.
+
+\bibitem{smoothquant}
+G.~Xiao, J.~Lin, M.~Seznec, H.~Wu, J.~Demouth, and S.~Han.
+\newblock SmoothQuant: Accurate and efficient post-training quantization for large language models.
+\newblock In \emph{ICML}, 2023. arXiv:2211.10438.
+
+\bibitem{awq}
+J.~Lin, J.~Tang, H.~Tang, S.~Yang, X.~Dang, C.~Gan, and S.~Han.
+\newblock AWQ: Activation-aware weight quantization for on-device LLM compression and acceleration.
+\newblock In \emph{MLSys}, 2024. arXiv:2306.00978.
+
+\bibitem{gptq}
+E.~Frantar, S.~Ashkboos, T.~Hoefler, and D.~Alistarh.
+\newblock GPTQ: Accurate post-training quantization for generative pre-trained transformers.
+\newblock In \emph{ICLR}, 2023. arXiv:2210.17323.
+
+\bibitem{qdiffusion}
+X.~Li, Y.~Liu, L.~Lian, H.~Yang, Z.~Dong, D.~Kang, S.~Zhang, and K.~Keutzer.
+\newblock Q-Diffusion: Quantizing diffusion models.
+\newblock In \emph{ICCV}, 2023. arXiv:2302.04304.
+
+\bibitem{ptqd}
+Y.~He, L.~Liu, J.~Liu, W.~Wu, H.~Zhou, and B.~Zhuang.
+\newblock PTQD: Accurate post-training quantization for diffusion models.
+\newblock In \emph{NeurIPS}, 2023. arXiv:2305.10657.
+
+\bibitem{svdquant}
+M.~Li, Y.~Lin, Z.~Zhang, T.~Cai, X.~Li, J.~Guo, E.~Xie, C.~Meng, J.-Y. Zhu, and S.~Han.
+\newblock SVDQuant: Absorbing outliers by low-rank components for 4-bit diffusion models.
+\newblock In \emph{ICLR}, 2025. arXiv:2411.05007.
+
+\bibitem{rocm}
+AMD.
+\newblock ROCm documentation, rocWMMA, and rocBLAS.
+\newblock \url{https://rocm.docs.amd.com/}, 2026.
+
+\bibitem{rocblas}
+AMD.
+\newblock rocBLAS: Next generation BLAS implementation for ROCm.
+\newblock \url{https://github.com/ROCm/rocBLAS}, 2026.
+
+\bibitem{ck}
+AMD.
+\newblock Composable Kernel (CK).
+\newblock \url{https://github.com/ROCm/composable_kernel}, 2026.
+
+\bibitem{aiter}
+AMD.
+\newblock AITer: AI Tensor Engine for ROCm.
+\newblock \url{https://github.com/ROCm/aiter}, 2025.
+
+\bibitem{iron}
+E.~Hunhoff, J.~Melber, K.~Denolf, et al.
+\newblock Efficiency, expressivity, and extensibility in a close-to-metal NPU programming interface.
+\newblock In \emph{FCCM}, 2025. arXiv:2504.18430.
+\newblock Software: \url{https://github.com/amd/IRON}.
+
+\bibitem{amd395}
+AMD.
+\newblock AMD Ryzen AI MAX+ 395 product specifications.
+\newblock \url{https://www.amd.com/en/products/processors/laptop/ryzen/ai-300-series/amd-ryzen-ai-max-plus-395.html}, 2026.
+
+\bibitem{comfy_kitchen}
+Comfy-Org.
+\newblock comfy-kitchen: Fast kernel library for diffusion inference.
+\newblock \url{https://github.com/Comfy-Org/comfy-kitchen}, 2026.
+
+\bibitem{xrt}
+AMD.
+\newblock Xilinx Runtime (XRT) documentation.
+\newblock \url{https://xilinx.github.io/XRT/}, 2026.
+
+\bibitem{powerinfer2}
+Z.~Xue, Y.~Song, Z.~Mi, L.~Chen, Y.~Xia, and H.~Chen.
+\newblock PowerInfer-2: Fast large language model inference on a smartphone.
+\newblock \emph{arXiv:2406.06282}, 2024.
+
+\bibitem{mlx}
+A.~Hannun, et al.
+\newblock MLX: An array framework for Apple silicon.
+\newblock \url{https://github.com/ml-explore/mlx}, 2023.
+
+\bibitem{roofline}
+S.~Williams, A.~Waterman, and D.~Patterson.
+\newblock Roofline: An insightful visual performance model for multicore architectures.
+\newblock \emph{Communications of the ACM}, 52(4):65--76, 2009.
+
+\bibitem{xdit}
+J.~Fang, J.~Pan, X.~Sun, A.~Li, and J.~Wang.
+\newblock xDiT: An inference engine for diffusion transformers (DiTs) with massive parallelism.
+\newblock \emph{arXiv:2411.01738}, 2024.
+
+\bibitem{distrifusion}
+M.~Li, T.~Cai, J.~Cao, Q.~Zhang, H.~Cai, J.~Bai, Y.~Jia, M.-Y. Liu, K.~Li, and S.~Han.
+\newblock DistriFusion: Distributed parallel inference for high-resolution diffusion models.
+\newblock In \emph{CVPR}, 2024.
+
+\bibitem{deepcache}
+X.~Ma, G.~Fang, and X.~Wang.
+\newblock DeepCache: Accelerating diffusion models for free.
+\newblock In \emph{CVPR}, 2024.
+
+\bibitem{llmnpu}
+D.~Xu, H.~Zhang, L.~Yang, R.~Liu, G.~Huang, M.~Xu, and X.~Liu.
+\newblock Fast on-device LLM inference with NPUs.
+\newblock In \emph{ASPLOS}, 2025. arXiv:2407.05858.
+
+\bibitem{tmac}
+J.~Wei, S.~Cao, T.~Cao, L.~Ma, L.~Wang, Y.~Zhang, and M.~Yang.
+\newblock T-MAC: CPU renaissance via table lookup for low-bit LLM deployment on edge.
+\newblock In \emph{EuroSys}, 2025. arXiv:2407.00088.
+
+\bibitem{teacache}
+F.~Liu, S.~Zhang, X.~Wang, Y.~Wei, H.~Qiu, Y.~Zhao, Y.~Zhang, Q.~Ye, and F.~Wan.
+\newblock Timestep embedding tells: It's time to cache for video diffusion model.
+\newblock \emph{arXiv:2411.19108}, 2024.
+
+\bibitem{duca}
+C.~Zou, E.~Zhang, R.~Guo, H.~Xu, C.~He, X.~Hu, and L.~Zhang.
+\newblock Accelerating diffusion transformers with dual feature caching.
+\newblock \emph{arXiv:2412.18911}, 2024.
+\end{thebibliography}
+
+
+\appendix
+\section{Reproducibility Commands and Versions}
+\label{app:repro}
+All commands below are run from the artifact repository root inside the AMD 395 container with the repository environment sourced (\code{engine/scripts/env.sh} sets \code{LD\_LIBRARY\_PATH} and XRT paths; export \code{H3\_BUILD} to the NPU build directory to enable the dual-engine path).
+
+\begin{table}[!ht]
+\centering
+\small
+\caption{Software and hardware versions used for all measurements (taken from \code{paper/logs/sglang\_version.txt} and \code{paper/logs/probe\_395.txt}).}
+\label{tab:versions}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Component & Version / identifier \\
+\midrule
+SoC / memory & AMD Ryzen AI MAX+ 395, 128\,GB LPDDR5X, \code{gfx1151} \\
+\igpu{} / \npu & 40 CU RDNA 3.5 / 32 AIE XDNA~2 \\
+OS kernel & Linux 7.0.0-44-generic \\
+ROCm & 7.2.4 \\
+XRT & 2.25.37 (build 0026185) \\
+IRON / AIE toolchain & AMD IRON package + AIE toolchain (external; not vendored) \\
+SGLang & 0.5.22.dev542+g9f5d87125 \\
+Diffusers & 0.37.0 \\
+SGLang container & \code{rocm/sgl-dev:v0.5.21-rocm724-gfx1151-20261008} \\
+Container digest & \code{sha256:784279c9...bf2f1b} \\
+comfy-kitchen & int8 backend pinned in the SGLang image \\
+Rust toolchain & stable (release build, \code{--release}) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Aligned pack.} \code{scripts/pack\_aligned.py} repacks, checks, and restores the aligned layout (\code{--align 256}, \code{--check}, \code{--restore}); see \code{docs/model.md}.
+
+\paragraph{20-prompt evaluation.}
+{\small\begin{verbatim}
+export H3_BUILD=/path/to/npu_build
+M=/path/to/config; D=/path/to/dit_aligned.safetensors
+T=/path/to/te_aligned.safetensors; V=/path/to/vae.safetensors
+python3 scripts/eval_h3.py --engine engine/target/release/tandem \
+  --model-dir $M --dit $D --te $T --vae $V \
+  --pdd $M/pdd_fused_heads.safetensors \
+  --prompts benchmarks/prompts_20.json --seeds 42,43,44 --widths 1024,2048 \
+  --out-dir runs/h3 --env H3_DUAL=1 --env H3_PROFILE=0
+\end{verbatim}}
+
+\paragraph{SGLang 5-prompt subset.}
+{\small\begin{verbatim}
+export SGLANG_PYTHONPATH=/path/to/sglang:/path/to/comfy-kitchen
+export SGLANG_MODEL_PATH=/path/to/config
+export SGLANG_DIT=/path/to/minimax_h3_image_pruned_int8_convrot.safetensors
+export SGLANG_TE=/path/to/qwen3vl_32b_minimax_h3_int8_convrot.safetensors
+export SGLANG_VAE=/path/to/minimax_h3_image_vae_fp16.safetensors
+# 2048^2: 5 prompts x seeds 42,43,44 (15 runs)
+python3 benchmarks/sglang/run_sglang_subset.py \
+  --prompts benchmarks/prompts_20.json --subset benchmarks/sglang_subset.json \
+  --seeds 42,43,44 --widths 2048 --steps 6 \
+  --min-generation-area 1048576 --out-dir runs/sglang_2k
+# 1024^2: p01 seeds 42,43,44; p03/p08/p15/p20 seed 42 (7 runs)
+python3 benchmarks/sglang/run_sglang_subset.py \
+  --prompts benchmarks/prompts_20.json --subset benchmarks/sglang_subset.json \
+  --seeds 42 --widths 1024 --seeds-per-prompt p01=42,43,44 --steps 6 \
+  --min-generation-area 1048576 --out-dir runs/sglang_1k
+\end{verbatim}}
+SGLang: \code{rocm/sgl-dev} image (tag/digest in \code{paper/logs/sglang\_version.txt}), comfy-kitchen int8 backend, version 0.5.22.dev542+g9f5d87125, Diffusers 0.37.0; \code{--min-generation-area 1048576} sets the 1024$^2$ canvas (no-op at 2048$^2$). The 1K dual path uses M=1280 NPU slices from \code{npu/build\_npu\_slices.py}; the 2K path uses M=4352 slices.
+
+\paragraph{Matched initial latent.} The SGLang initial latent is a seeded \code{torch.randn} on the target device, packed into 96 channels; the same \code{.bin} is passed to Tandem via \code{--latent}:
+{\small\begin{verbatim}
+import torch
+def rows(lh, lw, seed=42):
+    g = torch.Generator(device='cuda').manual_seed(seed)
+    n = torch.randn(1, 24, 1, lh, lw, generator=g, device='cuda', dtype=torch.float32)
+    return n.cpu().reshape(1, 24, 1, lh // 2, 2, lw // 2, 2) \
+            .permute(0, 2, 3, 5, 1, 4, 6).reshape(-1, 96).contiguous()
+for lh, lw, name in [(32, 32, '512'), (64, 64, '1k'), (128, 128, '2k')]:
+    rows(lh, lw).numpy().astype('<f4').tofile(f'latent_sglang_{name}.bin')
+\end{verbatim}}
+The same script is included as \code{paper/analysis/make\_latents.py}.
+
+\paragraph{Quality and ablations.} Run \code{make\_quality.py} and \code{make\_matched\_quality.py} under \code{paper/analysis/}, \code{make\_qual\_fig.py} for Figure~\ref{fig:qual} (the lighthouse pair is committed under \code{paper/quality\_pair/}; p08/p20 PNG inputs are not committed), and \code{cross\_shape\_bench.py} under \code{scripts/}; see \code{paper/README.md}. Dual/iGPU parity is checked with \code{tandem dual-check} (non-zero on any mismatch) and \code{tandem gpu-selftest} (non-zero on any tolerance violation; diagnostic diffs are informational). The paired dual ablation is run with \code{analysis/dual\_ab.py --engine <tandem> --model-dir <config> --dit <dit\_aligned> --te <te\_aligned> --vae <vae> --pdd <pdd\_fused\_heads> --out-dir <dir> --prompt ... --width 2048 --height 2048 --seed 42}; \code{H3\_PROFILE=1} enables per-stage synchronization.
+
+\end{document}

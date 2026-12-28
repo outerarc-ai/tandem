@@ -1,0 +1,10 @@
+[package]
+name = "tandem-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tandem-core = { path = "../tandem-core" }
+tandem-npu = { path = "../tandem-npu" }
+tandem-igpu = { path = "../tandem-igpu" }

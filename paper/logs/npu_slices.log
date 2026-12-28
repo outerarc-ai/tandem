@@ -1,0 +1,8 @@
+=== qkv ===
+{"kind":"npu_bench","m":4352,"k":5376,"n":7168,"k_tile":768,"ct_k":128,"n_tile":64,"wall_ms":14.574,"kernel_ms":13.056,"tops_wall":23.015,"tops_kernel":25.691,"round_medians_wall_ms":[15.095405, 14.97077, 14.573545000000001, 14.998041, 15.228119999999999]}
+=== fc1 ===
+{"kind":"npu_bench","m":4352,"k":5376,"n":9472,"k_tile":768,"ct_k":128,"n_tile":64,"wall_ms":19.627,"kernel_ms":17.655,"tops_wall":22.582,"tops_kernel":25.104,"round_medians_wall_ms":[20.07426, 19.995936999999998, 19.725806, 19.975394, 19.627492]}
+=== fc2 ===
+{"kind":"npu_bench","m":4352,"k":15360,"n":1536,"k_tile":768,"ct_k":128,"n_tile":64,"wall_ms":11.999,"kernel_ms":10.991,"tops_wall":17.114,"tops_kernel":18.683,"round_medians_wall_ms":[12.510317, 12.568639, 12.471525000000002, 12.001007, 11.999087000000001]}
+=== out ===
+{"kind":"npu_bench","m":4352,"k":7680,"n":1408,"k_tile":768,"ct_k":128,"n_tile":64,"wall_ms":5.801,"kernel_ms":5.241,"tops_wall":16.226,"tops_kernel":17.958,"round_medians_wall_ms":[5.800555, 5.838627, 5.975133, 5.821276999999999, 5.824607]}

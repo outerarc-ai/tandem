@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "notes": "5-prompt subset for the SGLang int8 baseline (20x3x2 is run for the Tandem engine).",
+  "prompt_ids": ["p01", "p03", "p08", "p15", "p20"]
+}

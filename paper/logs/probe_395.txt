@@ -1,0 +1,21 @@
+# probe_395 2026-12-26T15:49:27+08:00
+Linux 94bc30fc67f0 7.0.0-44-generic #44~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Tue Nov 10 20:33:11 UTC 2 x86_64 x86_64 x86_64 GNU/Linux
+PRETTY_NAME="Ubuntu 24.04.4 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+VERSION="24.04.4 LTS (Noble Numbat)"
+  Name:                    AMD RYZEN AI MAX+ 395 w/ Radeon 8060S
+  Marketing Name:          AMD RYZEN AI MAX+ 395 w/ Radeon 8060S
+  Vendor Name:             CPU
+  Name:                    gfx1151
+  Marketing Name:          Radeon 8060S Graphics
+  Vendor Name:             AMD
+ROCm/HIP: 7.2.53211-97f5574fe2
+# XRT version.json
+{
+  "BUILD_VERSION" : "2.25.37",
+  "BUILD_VERSION_DATE" : "Tue, 30 Jun 2026 03:49:34 +0000",
+  "BUILD_BRANCH" : "HEAD",
+  "VERSION_HASH" : "0026185de81a179dc7d886197d3e35f9a179b4e8",
+  "VERSION_HASH_DATE" : "Tue, 23 Jun 2026 09:36:22 +0800"
+}

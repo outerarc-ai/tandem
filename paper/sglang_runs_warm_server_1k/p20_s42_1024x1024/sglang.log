@@ -1,0 +1,43 @@
+[12-26 00:11:48] Sampling params:
+                       width: 1024
+                      height: 1024
+                  num_frames: 1
+                         fps: 24
+                      prompt: <redacted, len=134>
+                  neg_prompt: None
+                        seed: 42
+                 infer_steps: 6
+      num_outputs_per_prompt: 1
+              guidance_scale: 1.0
+     embedded_guidance_scale: 6.0
+                    n_tokens: None
+                  flow_shift: None
+                  image_path: None
+                 save_output: True
+            output_file_path: paper/sglang_runs_1k_server/c2975d57-67b3-472f-a73a-d2d7c845b5ad.png
+        
+[12-26 00:11:48] Running pipeline stages: ['MiniMaxH3PartitionAdmissionStage', 'MiniMaxH3TextEncodingStage', 'MiniMaxH3VisualEncodingStage', 'MiniMaxH3LatentPreparationStage', 'MiniMaxH3TimestepPreparationStage', 'MiniMaxH3DenoisingStage', 'MiniMaxH3DecodingStage']
+[12-26 00:11:48] [MiniMaxH3PartitionAdmissionStage] started...
+[12-26 00:11:48] [MiniMaxH3PartitionAdmissionStage] finished in 0.0000 seconds
+[12-26 00:11:48] [MiniMaxH3TextEncodingStage] started...
+[12-26 00:11:49] [MiniMaxH3TextEncodingStage] finished in 0.2323 seconds
+[12-26 00:11:49] [MiniMaxH3VisualEncodingStage] started...
+[12-26 00:11:49] [MiniMaxH3VisualEncodingStage] finished in 0.0000 seconds
+[12-26 00:11:49] [MiniMaxH3LatentPreparationStage] started...
+[12-26 00:11:49] [MiniMaxH3LatentPreparationStage] finished in 0.0005 seconds
+[12-26 00:11:49] [MiniMaxH3TimestepPreparationStage] started...
+[12-26 00:11:49] [MiniMaxH3TimestepPreparationStage] finished in 0.0001 seconds
+[12-26 00:11:49] [MiniMaxH3DenoisingStage] started...
+
+minimax_h3 image denoise:   0%|          | 0/6 [00:00<?, ?it/s]
+minimax_h3 image denoise:  33%|███▎      | 2/6 [00:00<00:00, 17.54it/s]
+minimax_h3 image denoise:  67%|██████▋   | 4/6 [00:00<00:00, 18.65it/s]
+minimax_h3 image denoise: 100%|██████████| 6/6 [00:00<00:00, 18.39it/s]
+minimax_h3 image denoise: 100%|██████████| 6/6 [00:00<00:00, 18.33it/s]
+[12-26 00:11:57] [MiniMaxH3DenoisingStage] finished in 8.3293 seconds
+[12-26 00:11:57] [MiniMaxH3DecodingStage] started...
+[12-26 00:11:58] [MiniMaxH3DecodingStage] finished in 0.6626 seconds
+[12-26 00:11:58] Output saved to [1;36mpaper/sglang_runs_1k_server/c2975d57-67b3-472f-a73a-d2d7c845b5ad.png[0;0m
+[12-26 00:11:58] Pixel data generated successfully in [92m9.24[0;0m seconds
+[12-26 00:11:58] Peak memory usage: 48558.00 MB
+[2026-12-26 00:11:58] [32mINFO[0m:     127.0.0.1:55444 - "[1mPOST /v1/images/generations HTTP/1.1[0m" [32m200 OK[0m

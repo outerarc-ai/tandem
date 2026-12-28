@@ -1,0 +1,14 @@
+[tandem] prompt tokens: 46 (padded 48)
+[tandem] TE weights: zero-copy mapped (700 tensors)
+[tandem] loaded 50 TE layers
+[tandem] DiT weights: zero-copy mapped (420 tensors)
+[tandem] loaded 50 DiT blocks + meta
+[tandem] TE encode done in 0.83s
+[tandem] dual: NPU slices qkv N=7168 fc1 N=9472 fc2 N=1536 out N=1408 m_pad=4352/4352 blocks=50
+[tandem] DiT loaded in 0.84s
+[tandem] denoise done in 28.41s
+[tandem] VAE decode done in 1.57s
+[tandem] rgb convert in 0.01s
+[tandem] png encode in 0.05s
+[tandem] wrote output/ab_e34_n3.png in 31.61s total
+{"kind":"generate","width":2048,"height":2048,"text_len":46,"img_rows":4096,"seq_len":4160,"seed":42,"total_ms":31612.4}

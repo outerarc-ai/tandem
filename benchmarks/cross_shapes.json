@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "notes": "Cross-shape GEMM microbenchmarks: H3 DiT projections + LLM-like prefill/decode + bf16 shapes. dtype=int8 uses igpu-bench / npu-bench; dtype=bf16 uses bf16-bench. For NPU insts built for padded M (e.g. H3 4160->4352), set npu_M in the entry.",
+  "gemm": [
+    {"name": "h3_qkv_2k", "M": 4160, "K": 5376, "N": 21504, "dtype": "int8", "npu_M": 4352},
+    {"name": "h3_fc1_2k", "M": 4160, "K": 5376, "N": 28672, "dtype": "int8", "npu_M": 4352},
+    {"name": "h3_fc2_2k", "M": 4160, "K": 14336, "N": 5376, "dtype": "int8", "npu_M": 4352},
+    {"name": "h3_out_2k", "M": 4160, "K": 7168, "N": 5376, "dtype": "int8", "npu_M": 4352},
+    {"name": "llm_prefill_qkv", "M": 512, "K": 4096, "N": 6144, "dtype": "int8"},
+    {"name": "llm_prefill_mlp", "M": 512, "K": 4096, "N": 28672, "dtype": "int8"},
+    {"name": "llm_prefill_down", "M": 512, "K": 14336, "N": 4096, "dtype": "int8"},
+    {"name": "llm_decode_qkv_m32", "M": 32, "K": 4096, "N": 6144, "dtype": "int8"},
+    {"name": "llm_decode_mlp_m32", "M": 32, "K": 4096, "N": 28672, "dtype": "int8"},
+    {"name": "llm_decode_qkv_m1", "M": 1, "K": 4096, "N": 6144, "dtype": "int8"},
+    {"name": "bf16_mlp_m512", "M": 512, "K": 4096, "N": 11008, "dtype": "bf16"},
+    {"name": "bf16_mlp_m2349", "M": 2349, "K": 4096, "N": 11008, "dtype": "bf16"}
+  ]
+}

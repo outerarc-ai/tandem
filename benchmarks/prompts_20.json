@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "notes": "20-prompt evaluation set for MiniMax-H3-Image on AMD 395. Prompts are generic; keep the same set for all baselines and report seeds/resolutions.",
+  "prompts": [
+    {"id": "p01", "prompt": "A cozy wooden cabin beside a calm alpine lake at sunrise, warm light on the porch, mist over the water, photorealistic, 35mm lens", "tags": ["landscape", "photorealistic"]},
+    {"id": "p02", "prompt": "A red fox sitting in fresh snow, soft winter morning light, detailed fur, shallow depth of field, wildlife photography", "tags": ["animal", "photorealistic"]},
+    {"id": "p03", "prompt": "A futuristic tram gliding through a rainy neon city street at night, reflections on wet asphalt, cinematic lighting, wide angle", "tags": ["urban", "sci-fi"]},
+    {"id": "p04", "prompt": "A ceramic coffee cup on a wooden table beside an open notebook and a small green plant, soft window light, minimalist product photography", "tags": ["product", "still-life"]},
+    {"id": "p05", "prompt": "Portrait of an elderly fisherman with weathered hands and a wool sweater, harbor in the background, natural overcast light, 85mm portrait", "tags": ["portrait", "photorealistic"]},
+    {"id": "p06", "prompt": "An illustrated map of a floating island with waterfalls, bridges, tiny houses and airships, warm storybook style, clean linework", "tags": ["illustration", "fantasy"]},
+    {"id": "p07", "prompt": "A vintage bicycle leaning against a pastel wall with flowering vines, Mediterranean afternoon light, film photography", "tags": ["street", "film"]},
+    {"id": "p08", "prompt": "A bowl of ramen with soft-boiled egg, scallions and steam rising, dark slate background, moody food photography, macro detail", "tags": ["food", "photorealistic"]},
+    {"id": "p09", "prompt": "A small robot watering plants in a sunlit greenhouse, gentle watercolor style, soft pastel colors", "tags": ["illustration", "watercolor"]},
+    {"id": "p10", "prompt": "A modern minimalist living room with floor-to-ceiling windows overlooking a forest, morning light, architectural interior photography", "tags": ["interior", "architecture"]},
+    {"id": "p11", "prompt": "A sailboat on a turquoise sea under dramatic clouds, high contrast, aerial perspective, travel magazine cover", "tags": ["landscape", "travel"]},
+    {"id": "p12", "prompt": "A dragon curled around a mountain peak at dusk, epic fantasy concept art, painterly, warm rim light", "tags": ["fantasy", "concept-art"]},
+    {"id": "p13", "prompt": "A street market in the early morning with fruit stalls, bicycles and soft haze, documentary photography, candid moment", "tags": ["street", "documentary"]},
+    {"id": "p14", "prompt": "A glass terrarium with tiny moss garden and miniature stone path, studio lighting, clean background, macro photography", "tags": ["macro", "still-life"]},
+    {"id": "p15", "prompt": "A retro-futuristic space station orbiting a ringed planet, warm interior lights, detailed concept art, cinematic composition", "tags": ["sci-fi", "concept-art"]},
+    {"id": "p16", "prompt": "A child flying a kite in a green meadow under a bright sky, joyful motion, soft illustration style", "tags": ["illustration", "character"]},
+    {"id": "p17", "prompt": "A snowy mountain village at blue hour with warm windows, smoke from chimneys, cozy atmosphere, travel photography", "tags": ["landscape", "winter"]},
+    {"id": "p18", "prompt": "A close-up of a mechanical watch movement with gears and springs, dramatic lighting, high detail product photography", "tags": ["product", "macro"]},
+    {"id": "p19", "prompt": "A desert canyon at sunset with layered rock formations and a winding river, wide panoramic view, natural colors", "tags": ["landscape", "nature"]},
+    {"id": "p20", "prompt": "A quiet bookstore interior with tall wooden shelves, a reading lamp and a cat sleeping on a chair, warm evening light, cozy atmosphere", "tags": ["interior", "cozy"]}
+  ]
+}

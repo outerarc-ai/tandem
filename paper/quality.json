@@ -1,0 +1,51 @@
+{
+  "description": "Matched-initial-latent quality and determinism for the 2048^2, 6-step, seed-42 lighthouse prompt (SGLang int8 vs Tandem).",
+  "source": {
+    "sglang_png": "quality_pair/sglang_lh_2k.png",
+    "h3_png": "quality_pair/tandem_lh_2k.png",
+    "block": 64
+  },
+  "lighthouse": {
+    "psnr_db": 29.415763620648598,
+    "mse": 74.38819122314453,
+    "maxdiff": 250,
+    "mean_abs_diff": 3.217775821685791,
+    "rms": 8.624858910332652,
+    "channel_bias": [
+      0.2710089683532715,
+      0.10831451416015625,
+      -0.014010906219482422
+    ],
+    "max_abs_channel_bias": 0.2710089683532715,
+    "block_psnr_min": 13.63903567703522,
+    "block_psnr_p10": 28.322250197404554,
+    "block_psnr_median": 40.1857001502251,
+    "block_psnr_p90": 48.10462321100493,
+    "block_psnr_max": 51.35479942192025,
+    "block_frac_below20_pct": 2.734375,
+    "grad_corr": {
+      "gx": 0.8949035437262988,
+      "gy": 0.8849473418823083
+    },
+    "grad_corr_mean": 0.8899254428043035,
+    "highpass_energy": {
+      "a": 2.8446305592854824,
+      "b": 2.8149016300837197,
+      "diff": 1.031327803929647
+    },
+    "ssim": 0.9662989887705932,
+    "lpips": 0.034763842821121216
+  },
+  "determinism": {
+    "h3_repeated_runs_same_md5": true,
+    "h3_runs_count": 8,
+    "h3_logged_runs": 3,
+    "h3_bf16_output_build_md5": "d2678d467ce6bbb411ffa10dbcff7d3e",
+    "h3_md5": "326beaa2b40fc1c096718f5d855b1bea",
+    "sglang_md5": "1bdeb9dd1346d0d8d72855f37602d906",
+    "sglang_hash_clusters": 2,
+    "sglang_inter_cluster_psnr_db": 31.62,
+    "sglang_other_cluster_md5": "6902f189...",
+    "sglang_md5_matches_baseline": true
+  }
+}

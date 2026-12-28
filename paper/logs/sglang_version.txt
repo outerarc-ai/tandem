@@ -1,0 +1,4 @@
+image=rocm/sgl-dev:v0.5.21-rocm724-gfx1151-20261008
+image_digest=sha256:784279c91ac7294d7b467f4b1c7ffafd2a3c405799fc05f23173137905bf2f1b
+sglang.__version__=0.5.22.dev542+g9f5d87125
+diffusers=0.37.0

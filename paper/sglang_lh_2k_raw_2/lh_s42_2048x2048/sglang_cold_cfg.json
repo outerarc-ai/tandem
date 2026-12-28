@@ -1,0 +1,17 @@
+{
+  "model_path": "config",
+  "component_weights_paths": {
+    "transformer": "/dev/shm/dit.safetensors",
+    "text_encoder": "weights/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+    "vae": "weights/vae/minimax_h3_image_vae_fp16.safetensors"
+  },
+  "prompt": "A lone lighthouse on a basalt cliff at dusk, cold blue sea mist rolling over black rocks, warm amber lamp glowing against a soft gradient sky, ultra detailed, photorealistic, 16k, crisp rock textures",
+  "width": 2048,
+  "height": 2048,
+  "num_inference_steps": 6,
+  "seed": 42,
+  "component_residency": "all=resident",
+  "minimax_h3_adaln_online": false,
+  "warmup_mode": "off",
+  "output_path": "paper/sglang_lh_2k_raw_2/lh_s42_2048x2048"
+}

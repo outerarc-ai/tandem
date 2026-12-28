@@ -1,0 +1,49 @@
+[12-26 00:12:08] Sampling params:
+                       width: 1024
+                      height: 1024
+                  num_frames: 1
+                         fps: 24
+                      prompt: <redacted, len=134>
+                  neg_prompt: None
+                        seed: 44
+                 infer_steps: 6
+      num_outputs_per_prompt: 1
+              guidance_scale: 1.0
+     embedded_guidance_scale: 6.0
+                    n_tokens: None
+                  flow_shift: None
+                  image_path: None
+                 save_output: True
+            output_file_path: paper/sglang_runs_1k_server/0c624d1e-cbcc-459c-b72b-06e8e14159f3.png
+        
+[12-26 00:12:08] Running pipeline stages: ['MiniMaxH3PartitionAdmissionStage', 'MiniMaxH3TextEncodingStage', 'MiniMaxH3VisualEncodingStage', 'MiniMaxH3LatentPreparationStage', 'MiniMaxH3TimestepPreparationStage', 'MiniMaxH3DenoisingStage', 'MiniMaxH3DecodingStage']
+[12-26 00:12:08] [MiniMaxH3PartitionAdmissionStage] started...
+[12-26 00:12:08] [MiniMaxH3PartitionAdmissionStage] finished in 0.0000 seconds
+[12-26 00:12:08] [MiniMaxH3TextEncodingStage] started...
+[12-26 00:12:08] [MiniMaxH3TextEncodingStage] finished in 0.0004 seconds
+[12-26 00:12:08] [MiniMaxH3VisualEncodingStage] started...
+[12-26 00:12:08] [MiniMaxH3VisualEncodingStage] finished in 0.0000 seconds
+[12-26 00:12:08] [MiniMaxH3LatentPreparationStage] started...
+[12-26 00:12:08] [MiniMaxH3LatentPreparationStage] finished in 0.0022 seconds
+[12-26 00:12:08] [MiniMaxH3TimestepPreparationStage] started...
+[12-26 00:12:08] [MiniMaxH3TimestepPreparationStage] finished in 0.0001 seconds
+[12-26 00:12:08] [MiniMaxH3DenoisingStage] started...
+
+minimax_h3 image denoise:   0%|          | 0/6 [00:00<?, ?it/s]
+minimax_h3 image denoise:  33%|███▎      | 2/6 [00:00<00:00, 17.55it/s]
+minimax_h3 image denoise:  67%|██████▋   | 4/6 [00:00<00:00, 18.83it/s]
+minimax_h3 image denoise: 100%|██████████| 6/6 [00:00<00:00, 19.31it/s]
+[12-26 00:12:16] [MiniMaxH3DenoisingStage] finished in 8.3612 seconds
+[12-26 00:12:16] [MiniMaxH3DecodingStage] started...
+[12-26 00:12:17] [MiniMaxH3DecodingStage] finished in 0.6651 seconds
+[12-26 00:12:17] Output saved to [1;36mpaper/sglang_runs_1k_server/0c624d1e-cbcc-459c-b72b-06e8e14159f3.png[0;0m
+[12-26 00:12:17] Pixel data generated successfully in [92m9.04[0;0m seconds
+[12-26 00:12:17] Peak memory usage: 48558.00 MB
+[2026-12-26 00:12:17] [32mINFO[0m:     127.0.0.1:38808 - "[1mPOST /v1/images/generations HTTP/1.1[0m" [32m200 OK[0m
+[2026-12-26 00:12:52] [32mINFO[0m:     Shutting down
+[2026-12-26 00:12:52] [32mINFO[0m:     Waiting for application shutdown.
+[12-26 00:12:52] FastAPI app is shutting down...
+[2026-12-26 00:12:52] [32mINFO[0m:     Application shutdown complete.
+[2026-12-26 00:12:52] [32mINFO[0m:     Finished server process [[36m3031692[0m]
+/usr/lib/python3.12/multiprocessing/resource_tracker.py:254: UserWarning: resource_tracker: There appear to be 1 leaked semaphore objects to clean up at shutdown
+  warnings.warn('resource_tracker: There appear to be %d '

@@ -1,0 +1,14 @@
+[h3] prompt tokens: 33 (padded 40)
+[h3] TE weights: zero-copy mapped (700 tensors)
+[h3] loaded 50 TE layers
+[h3] DiT weights: zero-copy mapped (420 tensors)
+[h3] TE encode done in 0.71s
+[h3] loaded 50 DiT blocks + meta
+[h3] dual: NPU slices qkv N=7168 fc1 N=9472 fc2 N=1536 out N=1408 m_pad=1280/1280 blocks=50
+[h3] DiT loaded in 48.21s
+[h3] denoise done in 6.92s
+[h3] VAE decode done in 0.33s
+[h3] rgb convert in 0.00s
+[h3] png encode in 0.01s
+[h3] wrote paper/matched_1024/p01_s42.png in 56.29s total
+{"kind":"generate","width":1024,"height":1024,"text_len":33,"img_rows":1024,"seq_len":1088,"seed":42,"total_ms":56291.0}

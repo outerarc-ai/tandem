@@ -1,0 +1,34 @@
+[tandem] prompt tokens: 46 (padded 48)
+[tandem] mmap register 27.1 GB in 0.273s
+[tandem] TE weights: zero-copy mapped (700 tensors)
+[tandem] loaded 50 TE layers
+[tandem] DiT weights: zero-copy mapped (420 tensors)
+[tandem] mmap register 21.0 GB in 0.222s
+[tandem] loaded 50 DiT blocks + meta
+[tandem] TE encode done in 0.80s
+[tandem] dual load prof s: alloc=0.36 pack_submit=0.00 (packing async)
+[tandem] dual: NPU slices qkv N=7168 fc1 N=9472 fc2 N=1536 out N=1408 m_pad=4352/4352 blocks=50
+[tandem] DiT loaded in 0.82s
+[tandem] profile_ms { "gate_mod1":274.9,"int8_qkv":5077.2,"qk_norm_rope":560.4,"attention":5195.0,"rotq_attn":199.4,"int8_out":1960.7,"gate_mod2":281.0,"int8_fc1":6837.4,"silu_rotq":569.8,"unused":0.0,"int8_fc2":4058.0 }
+[tandem] profile_tile_ms phase1=0.0 igpu=0.0 npu_wait=0.0 drain=0.0
+[tandem] profile_dual_ms npu_wait=[4883.6,1903.9,6730.0,4034.8] pre_sync=[0.1,0.0,0.1,0.1]
+[tandem] denoise done in 25.18s
+[tandem] vae_batch prof ms: gemm=85.42 attn+rope=15.72 misc=11.63 batch=9 s=261
+[tandem] vae_batch prof ms: gemm=83.33 attn+rope=15.51 misc=11.52 batch=9 s=261
+[tandem] vae_batch prof ms: gemm=83.48 attn+rope=15.42 misc=11.54 batch=9 s=261
+[tandem] vae_batch prof ms: gemm=85.29 attn+rope=15.75 misc=11.65 batch=9 s=261
+[tandem] vae_batch prof ms: gemm=84.16 attn+rope=15.52 misc=11.65 batch=9 s=261
+[tandem] vae_batch prof ms: gemm=84.05 attn+rope=15.80 misc=11.48 batch=9 s=261
+[tandem] vae_batch prof ms: gemm=84.95 attn+rope=15.62 misc=11.71 batch=9 s=261
+[tandem] vae_batch prof ms: gemm=85.26 attn+rope=16.00 misc=11.54 batch=9 s=261
+[tandem] vae_batch prof ms: gemm=86.98 attn+rope=16.10 misc=11.84 batch=9 s=261
+[tandem] vae_batch prof ms: gemm=83.87 attn+rope=15.44 misc=11.44 batch=9 s=261
+[tandem] vae_batch prof ms: gemm=83.41 attn+rope=16.42 misc=11.42 batch=9 s=261
+[tandem] vae_batch prof ms: gemm=85.56 attn+rope=15.70 misc=11.67 batch=9 s=261
+[tandem] vae_batch prof ms: gemm=86.30 attn+rope=16.81 misc=11.70 batch=9 s=261
+[tandem] vae_batch prof ms: gemm=37.31 attn+rope=10.67 misc=5.08 batch=4 s=261
+[tandem] VAE decode done in 1.57s
+[tandem] rgb convert in 0.01s
+[tandem] png encode in 0.06s
+[tandem] wrote output/ab_e34_p2.png in 28.18s total
+{"kind":"generate","width":2048,"height":2048,"text_len":46,"img_rows":4096,"seq_len":4160,"seed":42,"total_ms":28176.3}

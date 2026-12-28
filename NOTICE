@@ -1,0 +1,24 @@
+Tandem inference engine
+Copyright 2026 Tandem contributors
+
+Original Tandem code is licensed under the MIT + No Capture License
+(MITNC-1.1; SPDX-License-Identifier: LicenseRef-MITNC-1.1), a source-available
+license (not OSI open source); see LICENSE.
+IRON-derived files under npu/iron_i8/ remain Apache-2.0 (see
+LICENSES/Apache-2.0.txt and their file headers).
+
+Third-party components and references:
+- IRON (AMD/Xilinx) — Apache-2.0; npu/iron_i8/ contains modified copies/
+  derivatives of IRON GEMM files (AMD copyright headers preserved; modification
+  notices added). This is not a complete IRON distribution; install IRON
+  separately. See npu/README.md.
+- rocWMMA / ROCm / HIP — MIT/AMD licenses; used via system installation.
+- XRT (Xilinx Runtime) — Apache-2.0; required for the NPU bridge; not bundled.
+- Rust crates: engine/Cargo.lock pins the full dependency set; each crate's
+  license is declared in its own package metadata (`cargo metadata`). Direct
+  dependencies include fancy-regex 0.11.0 and unicode-normalization 0.1.25.
+- MiniMax-H3-Image model weights are NOT included in this repository.
+  They are governed by the MiniMax-H3-Image Community License Agreement
+  (see ModelScope model card); this repository only provides code and scripts.
+
+This project is not affiliated with or endorsed by AMD, MiniMax, or Xilinx.
