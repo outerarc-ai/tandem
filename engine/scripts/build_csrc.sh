@@ -21,4 +21,10 @@ mkdir -p "$NATIVE"
   -I"$ROCM/include" "$ENG/csrc/igpu_kernels.hip" \
   -o "$NATIVE/libtandem_igpu_bridge.so"
 
-echo "built: $NATIVE/libtandem_npu_bridge.so $NATIVE/libtandem_igpu_bridge.so"
+# Qwen3.5 W8A8 engine kernels (dense int8 WMMA/GEMV, grouped MoE, GDN, attention).
+"$ROCM/bin/hipcc" -O2 -std=c++17 -fPIC -shared --offload-arch=gfx1151 \
+  -I"$ROCM/include" -I"$ENG/csrc" "$ENG/csrc/qwen35_engine.hip" \
+  -L"$NATIVE" -ltandem_npu_bridge -Wl,-rpath,"$NATIVE:$XRT/lib" \
+  -o "$NATIVE/libtandem_qwen35.so"
+
+echo "built: $NATIVE/libtandem_npu_bridge.so $NATIVE/libtandem_igpu_bridge.so $NATIVE/libtandem_qwen35.so"

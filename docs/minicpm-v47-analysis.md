@@ -104,3 +104,175 @@ Per-layer parameter counts (analytic):
   parity before baseline/profile; prioritize text-only decode + zero-copy load as first measurable milestones.
 - "All metrics better than SGLang" is a hypothesis; depends on SGLang baseline numbers. Commit only to measured,
   reproducible comparisons with same checkpoint/tokenizer/prompt, and report negative results.
+
+## 6. Measured baseline and entry-point analysis on 395 (2026-12-28)
+
+Environment: Ryzen AI MAX+ 395 (gfx1151 iGPU, XDNA2 NPU), ROCm 7.2.4, torch 2.9.1, Triton 3.7.0, SGLang
+upstream `c4e9d3a9e8`; model `OpenBMB/MiniCPM-V-4.7-35B-A3B-int4`; task evidence under
+local task artifacts (`output`, `logs`, `profile`, `scripts`).
+
+### 6.1 Weight bytes and bs=1 decode floor
+
+Exact accounting (headers only, 93,232 tensors, 22.611 GB payload):
+- routed experts INT4 payload 16.106 GB + aux 0.504 GB (per expert 1.622 MB, per layer 415.3 MB);
+- BF16 non-expert text: GDN 2.023 GB, full attention 0.545 GB, shared expert + router 0.294 GB;
+- `lm_head` 1.016 GB, `embed_tokens` 1.016 GB (per token reads one row = 4 KB), vision 1.045 GB, merger 0.061 GB.
+- **Active weights per token = 4.398 GB** (experts 8/256 519 MB + dense BF16 2862 MB + `lm_head` 1016 MB) plus
+  ~120 MB GDN state traffic (60 MB read + write).
+- Roofline on weights: 180/200/212/241 GB/s -> 40.9/45.5/48.2/54.8 tok/s. SGLang measures 25.1 tok/s ~ effective
+  112 GB/s (56% of 200 GB/s). Dense BF16 + `lm_head` are 88% of bytes; **the first opportunity is reaching the
+  bandwidth roof on the existing bytes**, then (separately, quality-gated) shrinking dense BF16.
+
+### 6.2 SGLang baseline and profiler decomposition
+
+- Startup (warm page cache): `load_weight` 22.7 s (cold 68.1 s), KV allocation 47.1 s, `scheduler_e2e` 175.7 s,
+  decode CUDA graph capture 52.2 s (~4 min to ready).
+- bs=1 text: TTFT 78 ms, decode **25.1 tok/s** (1024-token context 25.4 tok/s); bs=2/4 aggregate 47.4 / 89.5 tok/s;
+  prefill 1171 tokens 0.646 s (~1813 tok/s), 9222 tokens 5.73 s.
+- Images: 448x448 (64 image tokens) TTFT 0.27 s; 980x980 (320 image tokens) first run 3.0 s, steady 0.55 s
+  (new-shape Triton JIT in the first run).
+- Decode step (median, 39.86 ms wall / 37.80 ms kernels):
+  - BF16 dense GEMM (hipBLASLt) **24.22 ms (60.8%)**, 3.876 GB -> 160 GB/s; `lm_head` single kernel 4.64 ms (219 GB/s);
+  - W4A16 Triton MoE `fused_moe_kernel_gptq_awq` **11.30 ms (28.3%)**, 80 launches/step, ~47 GB/s effective;
+  - GDN 0.82 ms, MoE aux 0.80 ms, norms 0.30 ms, full attention 0.05 ms, gaps 2.08 ms.
+- Prefill step (1171 tokens, 620.8 ms): MoE 325.8 ms (52.5%, ~51 GB/s), dense 145.2 ms (23.4%), GDN chunk 102.1 ms,
+  full attention 13.8 ms, aux 14.1 ms, norms 8.6 ms. GDN/attention are not the decode bottleneck.
+
+### 6.3 iGPU microbenchmarks
+
+- Streaming read roof: 227-233 GB/s (Triton), 207 GB/s copy (r+w).
+- BF16 dense GEMV M=1: `torch.mv` is 1.5-3x faster than `F.linear` on gdn/qkv/lm_head; full 40-layer + `lm_head` pass
+  (3.876 GB) = 28.0 ms eager (138 GB/s). SGLang's `lm_head` reaches 219 GB/s, so ~200+ GB/s is attainable per shape.
+- W4A16 expert GEMV prototype (Triton, `[E,N,K/2]` uint8 runtime layout, exact vs reference): all 40 layers x 8 experts
+  = **4.95 ms** (105 GB/s) vs SGLang 11.30 ms (**2.28x**), with unoptimized byte loads; roof ~2.3 ms at 230 GB/s.
+- **Layout fact**: checkpoint `weight_packed` I32 `[N, K/8]` little-endian bytes are already the runtime uint8
+  `[N, K/2]` row layout (low nibble = even k, high = odd k, zero point 8); no transpose/bit shuffle is required.
+  `weight_scale` is BF16 `[N, K/128]`. SGLang's load-time transposes only return to this original byte order.
+- Original shards are misaligned: `data_start` 12,013,528 / 1,016,408, and every tensor in shard 1 has
+  `absolute_offset % 16 == 8`. An aligned pack only needs header/small-tensor padding (payload sizes are 256B
+  multiples); offline merged projections (`in_proj_qkv+z`, `q/k/v`, shared `gate/up`) can also be baked in.
+- Zero-copy prototype (`mmap` + `hipHostRegister`): **0.087 s for 20.0 GB + 0.013 s for 2.6 GB**, GPU streaming read
+  through the pinned mapping **223-230 GB/s**, warm host first touch 0.46 s; cold single-thread fault 100.7 s + 21.1 s
+  (disk/page-fault path, parallel loader needed like SGLang's multi-thread load). vs SGLang warm load 22.7 s + 4 min
+  startup: deterministic startup win.
+
+### 6.4 NPU + iGPU co-execution (measured on MiniCPM shapes)
+
+- NPU bf16 GEMM (IRON, M=1024): 4.26 TF at K2048/N12288, 4.33 TF N9216, 4.94 TF K4096/N2048, 5.21 TF N1024; iGPU
+  23.4-26.1 TF -> **NPU 5-6x slower**. NPU GEMV 43.6-44.3 GB/s vs iGPU mv 115-151 GB/s. Expert M=64 is rejected
+  (`M must be a multiple of 256`); expert split on NPU is structurally negative (also prior S5.3/S7 evidence).
+- Interleaved N-split A/B on dense prefill:
+  - M1024 K2048 N12288 (NPU N=2048): iGPU solo full 2474 us -> split 2082 us (-15.9%); with NPU running, iGPU split
+    slows to 2550 us (+22.5%); steady max(2550, 1747) -> **0.97x vs iGPU solo full**.
+  - M1024 K2048 N9216 (NPU N=1536): solo full 1588 us -> split 1270 us; concurrent iGPU split 1606 us (+26.5%);
+    steady -> **0.99x**.
+  - The offload saving is cancelled by ~22-26% iGPU slowdown whenever the NPU is active on the same workload.
+- Decode contention: iGPU dense pass 29.4-30.6 ms solo -> **50.5-57.0 ms (+1.8-1.9x)** with a sustained NPU GEMM loop
+  (both N=4096 and N=512); CPU-spin control only +7.6%; clocks are higher, not lower (sclk median 1413 vs 820 MHz,
+  max 2243 vs 1871; power 87.0 vs 62.5 W) -> shared memory/DMA/runtime contention rather than downclocks.
+  First post-idle NPU dispatch can show 125-155 ms outlier latency.
+- Tandem int8 kernels on MiniCPM shapes (`tandem igpu-bench` / `npu-bench`, iron_i8 out_i32):
+  - iGPU int8: M1024 K2048 N12288 28.7-29.4 TOPS, N9216 32.1 TOPS, K4096/N2048 25.8 TOPS, M64/N1024 3.2 TOPS,
+    M=1 GEMV only ~100 GB/s (0.20 TOPS);
+  - NPU int8: M1024 K2048 N12288 wall 2.87 ms / kernel 2.21 ms = 17.9 / 23.3 TOPS; N=2048 0.66 / 0.54 ms =
+    13.0 / 16.0 TOPS.
+  - Implication: only a **quality-gated dense W8A8 variant** could make NPU intra-op interesting (prefill N-split
+    ~1.2-1.5x theoretical after contention, needing lower-contention dispatch), never decode (W4A16 not native to NPU;
+    int8 unpack doubles bytes; NPU GEMV 44 GB/s) and never the vision tower (prior S12: ~6x slower).
+
+### 6.5 Revised entry points and Phase 2 plan
+
+1. **Aligned zero-copy pack + offline merge** (certain win): 256B-aligned pack, merged GDN/attn/shared projections,
+   keep original nibble bytes; runtime `mmap + hipHostRegister` (0.1 s / 22.6 GB, 223-230 GB/s). Lossless `--restore`.
+2. **Text-only decode prototype (bs=1)**: BF16 dense GEMV (vectorized HIP, target 200+ GB/s for 3.876 GB ->
+   ~18-19 ms), vectorized W4A16 expert GEMV (one launch per layer over 8 experts, target 3-5 ms -> roof 2.3 ms),
+   GDN/full-attn/aux lightweight (total ~2 ms today). Acceptance: token-for-token parity with SGLang greedy output,
+   step <= 25 ms (**>= 40 tok/s**, roofline 44.3 tok/s @ 200 GB/s), then bs=2/4 sweep.
+3. **Vision tower on iGPU** (SigLIP 27 layers + canvas M-RoPE, no NPU): eliminate new-shape JIT (3.0 s -> steady
+   0.55 s) and optimize high-res slice prefill; target stable low TTFT for 448/980 images.
+4. **Optional quality-gated dense int8/W4 arm** (reported separately from official INT4): halves dense+lm_head bytes
+   toward ~60-70+ tok/s decode with a custom int8 GEMV; only then re-evaluate NPU int8 prefill N-split.
+5. **NPU boundary**: keep NPU out of decode, expert GEMM and vision; request-level dual-engine (prior task) remains
+   the only broadly positive NPU role but needs a separate model/weight copy and is outside the same-checkpoint
+   official INT4 comparison.
+
+### 6.6 Code skeleton added
+
+`engine/crates/tandem-minicpm` (opt-in workspace member, no H3 crate/CLI behavior changed):
+- `config.rs`: MiniCPM-V 4.7 35B-A3B constants, layer pattern (10 full attention / 30 GDN), projection widths
+  matching checkpoint tensors (qkv 9216, gdn qkv 8192, z 4096);
+- `accounting.rs`: tensor classification and `active_decode_bytes` (top-8/256 experts + dense + lm_head + embed row);
+- `w4a16.rs`: nibble unpack (zero point 8), checkpoint I32 -> runtime uint8 layout equivalence, group-128 BF16 scale
+  dequantization, reference GEMV oracle, 256B alignment check.
+- Verified on remote: H3 original 19 tests + 8 new tests = 27 passed; native HIP/XRT bridge and release binary build.
+
+## 7. Round-2: register/cache-level co-execution findings (2026-12-29)
+
+Motivation: re-examine where NPU and iGPU can cooperate from the local-memory/cache hierarchy (NPU L1 64KB/core,
+memtile 512KB/column, `B_MAX_SLOTS=8`; iGPU LDS 64KB/CU, 32MB cache; both share LPDDR5X ~230GB/s).
+
+### 7.1 Contention root-cause correction
+
+- Earlier negative N-split (`IRON GEMM` bf16, 22-26% iGPU slowdown; dense decode pass 29->51-57ms) is a property of
+  IRON's **bfp16-emulated bf16 GEMM** path on NPU2 (`emulate_bf16_mmul_with_bfp16=True` default; disabling it is
+  slower: 2.93 vs 5.24 TF at M=1024,K=2048,N=4096). Re-testing with GPU-only probes:
+  - IRON bf16 loop: Triton streaming read 239.5 -> 165.9 (N=512) / 140.5 (N=4096) GB/s; dense CUDA-graph replay
+    30.2 -> 52.6 / 56.4 ms (graph == eager, so GPU-side contention, not launch gaps).
+  - Tandem int8 `iron_i8` resident-B loop (sync_bo=0, Rust harness): streaming read 227.5 -> 235.3 / 228.6
+    (after 233.2) GB/s; dense graph 29.35 -> 30.36 / 31.64 ms (after 30.45); eager unchanged -> **no destructive
+    contention**.
+- Cause consistent with dataflow: Tandem int8 keeps B resident in memtile for the slab and reads ~60GB/s average at
+  most (B 26MB + A re-fetch 48MB + C int32 50MB per 2.05ms call for M1024 K2048 N12288), while bf16 emulation has
+  low compute efficiency and much higher per-flop operand movement/occupancy. Exact bf16 microarchitectural mechanism
+  not isolated with counters (open).
+
+### 7.2 Dense int8 co-execution (Tandem int8 kernels, M=1024 K=2048)
+
+- Solo iGPU: N=12288 1.38-1.52ms (33.9-37.3 TOPS), N=10240 1.15, N=8192 0.978, N=7168 0.844, N=4096 0.548.
+- Solo NPU: kernel/wall (sync_bo=1): N=2048 0.434/0.558ms, N=4096 0.760/1.000, N=5120 0.919/1.210,
+  N=8192 1.414/1.852, N=12288 2.050/2.736; kernel 19.8-25.1 TOPS. sync_bo=0 (engine default) removes ~0.2-0.25ms
+  per-call BO sync.
+- N-split coexec (sync_bo=0, paired session): solo full 1.379-1.425ms; best balanced split 4608/7680: iGPU
+  0.828-0.846ms, NPU 0.919-0.920ms -> steady 0.920ms = **1.54x** (4096/8192 ~1.46x; 4352/7936 ~1.41x).
+  Near-additive compute (iGPU 34-39 + NPU 20-23 TOPS) with ~0-10% iGPU interference.
+- M scaling with 4096/8192 split: M=256 full 0.437 -> steady 0.373 (1.17x); M=512 0.780 -> 0.566 (1.38x);
+  M=1024 1.480 -> 1.018 (1.45x); M=2048 2.633 -> 2.064 (1.28x, split not rebalanced).
+- Effective cooperation level: **compute-bound native-int8 GEMM with memtile-resident B and large M (prefill)**.
+
+### 7.3 Multiple experts on NPU (int8)
+
+- Per-expert prefill shapes: gate/up (K=2048,N=1024): NPU kernel 6.97 TOPS (M256) / 11.2 (M512) vs iGPU int8
+  8.4-11 TOPS -> near parity. down (K=512,N=2048): NPU 3.6/5.2 TOPS vs iGPU 8.7/10.1 -> NPU 2-3x slower.
+  NPU requires M multiple of 256 (M=64 rejected; 2K prompt m_e~64 -> 4x padding; 8K m_e~256 fits).
+- "Merge top-8 experts into one fat GEMM" algebra is exact for bs=1 decode (all experts share x): gate_up
+  concatenated along N to N=8192, down along K to K=4096 (routing weights folded into h_e). Measured NPU padded
+  M=256: merged gate_up wall 0.843ms (kernel 0.607ms), merged down wall 0.437ms (kernel 0.337ms) -> 1.28ms/layer
+  vs iGPU W4A16 prototype 0.124ms/layer (~10x slower). Reasons: M=1 padded to 256, NPU GEMV bandwidth ~44GB/s,
+  16.8MB concatenated int8 B > 4MB memtile, and static DMA streams cannot gather the dynamic top-8 expert tensors
+  (runtime gather would add a 12.6MB/layer copy). Decode merge on NPU is structurally negative.
+- Expert prefill split (estimate from per-shape rates): with a W8A8 expert variant and M_e>=256, assigning ~40-50% of
+  gate/up experts and ~20% of down experts to NPU gives a potential ~1.3-1.55x on the expert part (not yet measured
+  end-to-end); requires 2x expert weight bytes and NPU prepacked-B copy/format.
+
+### 7.4 INT4 -> NPU conversion fidelity and paths
+
+- No native int4 GEMM in IRON operators; `dequant` is a separate int4+scale->bf16 pass (writes 2x bytes); FLM's
+  q4nx fused int4 projection exists only in Gemma4-specialized prebuilt kernels (no MoE/dynamic routing/shape
+  parameterization; ~4-5 TF effective estimate from FLM 1B). NPU2 bf16 is bfp16-emulated at ~5 TF vs iGPU 23-26 TF.
+- Actual checkpoint probe (12 expert tensors): per-row group-scale max/min median 1.37x; int4->per-row int8 weight
+  rel L2 median 0.661%; simulated W8A8 GEMM output rel L2 median 1.03% (max 1.43%).
+- Dense BF16->W8A8 probe (5 tensors): weight rel L2 median 0.99% (row max 3.31%); simulated W8A8 output rel L2
+  median 1.93% (max 2.92%, activation outliers) -> needs Hadamard rotation / group scaling + full quality gate;
+  never silently mixed into the official INT4 baseline.
+- Group-128 scales (16 per row) cannot be applied by NPU's per-row epilogue: options are (a) lossy per-row int8
+  requant, (b) 16 K-group partial GEMMs + fp32 scaled accumulation (16x dispatches/partials), or (c) custom AIE
+  in-core unpack+scale (no generic operator; FLM q4nx precedent only).
+
+### 7.5 Updated plan
+
+1. Official INT4 baseline stays entirely on iGPU (zero-copy pack, BF16 GEMV, vectorized W4A16 expert GEMV).
+2. NPU/iGPU cooperation is reserved for a **quality-gated W8A8 prefill variant**: dense N-split coexec (measured
+   1.4-1.6x on GEMM with Tandem int8 resident-B), plus whole-expert assignment for MoE at M_e>=256 (potential
+   1.3-1.55x, needs end-to-end validation); decode and vision remain on iGPU.
+3. New tool `tandem-minicpm` binary `minicpm_coexec` (npu/igpu/coexec modes with epoch/duration/sync-bo) added for
+   these experiments; tests remain 27 passed; no H3 crate/CLI change.

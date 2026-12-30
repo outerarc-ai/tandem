@@ -5,7 +5,9 @@ members = [
     "crates/tandem-npu",
     "crates/tandem-igpu",
     "crates/tandem-model",
+    "crates/tandem-minicpm",
     "crates/tandem-cli",
+    "crates/tandem-qwen35",
 ]
 
 [workspace.package]

@@ -1,0 +1,10 @@
+[package]
+name = "tandem-minicpm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tandem-core = { path = "../tandem-core" }
+tandem-igpu = { path = "../tandem-igpu" }
+tandem-npu = { path = "../tandem-npu" }
