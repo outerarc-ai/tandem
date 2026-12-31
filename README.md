@@ -4,6 +4,8 @@ A native **Rust + HIP/C++ + XDNA2 NPU** inference engine for the **Comfy-Org W8A
 
 This repository contains the engine, iGPU/NPU kernels, aligned-pack tooling, benchmark/evaluation scripts, and documentation. Original Tandem code is licensed under **MITNC-1.1** (MIT + No Capture, SPDX `LicenseRef-MITNC-1.1`, source-available and not OSI open source; see [LICENSE](LICENSE)); IRON-derived files under `npu/iron_i8/` remain **Apache-2.0** (see [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt) and [docs/third_party.md](docs/third_party.md)). Model weights are **not** included; see [docs/model.md](docs/model.md).
 
+**Paper**: *Tandem: A Unified-Memory Dual-Engine Inference System for MiniMax-H3-Image on AMD Ryzen AI MAX+ 395* — [arXiv:2612.46549](https://arxiv.org/abs/2612.46549).
+
 > **Status**: research / reference implementation. Verified on 20 prompts × 3 seeds × 1024²/2048² (120/120 runs, dual-engine at both resolutions), a 5-prompt SGLang cold-start subset (15 runs at 2048² + 7 runs at 1024²), cross-shape GEMM microbenchmarks, and matched-latent quality on the 2048² lighthouse plus the 5-prompt subset at both resolutions. 4K, batch>1, multi-concurrency, OOM paths, and W4A8 are **not yet verified**; bf16-reference quality is **out of scope** (no bf16 checkpoint evaluated).
 
 ## Highlights (2K, 6 steps, 5-prompt subset, 15 cold-start runs per engine)
@@ -115,7 +117,19 @@ See [docs/benchmarks.md](docs/benchmarks.md) for the measurement protocol, ablat
 
 ## Citation
 
-Paper: arXiv technical report (accompanying source and analysis artifacts in `paper/`; to be posted). Until then, please cite this repository.
+If you use Tandem or its artifacts, please cite the paper ([arXiv:2612.46549](https://arxiv.org/abs/2612.46549); accompanying source and analysis artifacts in `paper/`):
+
+```bibtex
+@misc{hu2026tandem,
+  title         = {Tandem: A Unified-Memory Dual-Engine Inference System for {MiniMax-H3-Image} on {AMD Ryzen AI MAX+ 395}},
+  author        = {Di Hu and Yige Xue and Xinwei Zheng and Shan Yang},
+  year          = {2026},
+  eprint        = {2612.46549},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.DC},
+  url           = {https://arxiv.org/abs/2612.46549}
+}
+```
 
 ## Acknowledgements
 

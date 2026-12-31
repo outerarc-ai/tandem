@@ -1,6 +1,6 @@
 # Paper Artifacts
 
-Analysis scripts, aggregated results, sanitized logs, and quality/output checks for the Tandem arXiv report. Model weights and the full generated image sets are not committed; the lighthouse PNG pair is included in `quality_pair/` so the headline quality metrics can be recomputed.
+Analysis scripts, aggregated results, sanitized logs, and quality/output checks for the Tandem paper ([arXiv:2612.46549](https://arxiv.org/abs/2612.46549)). Model weights and the full generated image sets are not committed; the lighthouse PNG pair is included in `quality_pair/` so the headline quality metrics can be recomputed.
 
 ## Layout
 
