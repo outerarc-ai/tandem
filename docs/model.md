@@ -14,7 +14,7 @@ This repository and the accompanying paper study the **Comfy-Org W8A8 ConvRot qu
 ## ModelScope package
 
 ModelScope package: `sai200711242/MiniMax-H3-Image-Tandem-W8A8-Aligned`
-(<https://www.modelscope.cn/models/sai200711242/MiniMax-H3-Image-Tandem-W8A8-Aligned>; link becomes active when the model package is released together with this repository).
+(<https://www.modelscope.cn/models/sai200711242/MiniMax-H3-Image-Tandem-W8A8-Aligned>; public; uploaded 2026-12-31 and verified against `checksums.sha256`, 29/29 files match).
 
 The package includes:
 - `LICENSE` — MiniMax-H3-Image Community License Agreement
